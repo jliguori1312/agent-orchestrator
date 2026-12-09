@@ -33,6 +33,11 @@ done
 [[ -n "$repo_slug" ]] || die "missing --repo <slug>"
 config_path="$(resolve_host_config "$config_path")"
 
+if [[ -z "${GH_TOKEN:-}" ]]; then
+  GH_TOKEN="$("${ORCHESTRATOR_ROOT}/scripts/gh-app-token" --config "$config_path" --repo "$repo_slug" --role worker)"
+  export GH_TOKEN
+fi
+
 issue_num="$("${ORCHESTRATOR_ROOT}/scripts/queue-worker" --config "$config_path" --repo "$repo_slug")"
 if [[ -z "$issue_num" ]]; then
   echo "worker-tick[${repo_slug}]: nothing eligible or WIP cap reached"
@@ -46,11 +51,13 @@ protected_file="$(repo_jq_optional "$config_path" "$repo_slug" '.guardrails.prot
 max_lines="$(repo_jq_optional "$config_path" "$repo_slug" '.guardrails.max_diff_lines' '300')"
 max_files="$(repo_jq_optional "$config_path" "$repo_slug" '.guardrails.max_diff_files' '10')"
 verify_cmd="$(repo_jq_optional "$config_path" "$repo_slug" '.verify.autonomous_command' 'pnpm typecheck && pnpm test')"
-paseo_host="$(host_jq "$config_path" '.paseo.host // ""')"
-provider="$(host_jq "$config_path" '.paseo.roles.worker.provider')"
-thinking="$(host_jq "$config_path" '.paseo.roles.worker.thinking // ""')"
-mode="$(host_jq "$config_path" '.paseo.roles.worker.mode // ""')"
-wait_timeout="$(host_jq "$config_path" '.paseo.roles.worker.wait_timeout // "25m"')"
+paseo_host="$(host_jq_optional "$config_path" '.paseo.host' '')"
+role_cfg="$(resolve_paseo_role "$config_path" worker 25m)"
+provider="$(jq -r '.provider' <<<"$role_cfg")"
+model="$(jq -r '.model' <<<"$role_cfg")"
+thinking="$(jq -r '.thinking' <<<"$role_cfg")"
+mode="$(jq -r '.mode' <<<"$role_cfg")"
+wait_timeout="$(jq -r '.wait_timeout' <<<"$role_cfg")"
 branch_name="agent/issue-${issue_num}"
 
 prompt="$(cat <<EOF
@@ -68,7 +75,7 @@ Run parameters:
 - Verify command: ${verify_cmd}
 - Protected paths check command:
     ${ORCHESTRATOR_ROOT}/scripts/check-protected-paths --repo-dir . --base origin/${base_branch} --protected-file ${protected_file} --include-worktree
-- Mint GitHub App token:
+- Authentication: GH_TOKEN is already pre-injected in your environment with a scoped 1-hour worker GitHub App token. Use \`gh\` and \`git push\` with \`\${GH_TOKEN}\` directly and never print it. Only if GH_TOKEN is unset (manual runs outside systemd), mint one with:
     export GH_TOKEN=\$(${ORCHESTRATOR_ROOT}/scripts/gh-app-token --config ${config_path} --repo ${repo_slug} --role worker)
 
 Carry #${issue_num} from inspection to a verified, self-reviewed DRAFT PR (or abort cleanly with a needs-human comment if it violates any guardrail), then stop. Never merge or approve a PR.
@@ -78,6 +85,7 @@ EOF
 cmd=(paseo run)
 [[ -n "$paseo_host" ]] && cmd+=(--host "$paseo_host")
 cmd+=(--provider "$provider")
+[[ -n "$model" ]] && cmd+=(--model "$model")
 [[ -n "$thinking" ]] && cmd+=(--thinking "$thinking")
 [[ -n "$mode" ]] && cmd+=(--mode "$mode")
 [[ -n "$wait_timeout" ]] && cmd+=(--wait-timeout "$wait_timeout")
@@ -91,16 +99,18 @@ cmd+=(
   --label "track=autonomous-worker"
   --label "repo=${repo_slug}"
   --label "issue=${issue_num}"
-  "$prompt"
 )
 
 if (( dry_run == 1 )); then
+  preview_cmd=("${cmd[@]}" --env "GH_TOKEN=REDACTED" "$prompt")
   echo "worker-tick[${repo_slug}]: dry-run issue=#${issue_num} branch=${branch_name}"
   printf 'cmd:'
-  printf ' %q' "${cmd[@]}"
+  printf ' %q' "${preview_cmd[@]}"
   printf '\n'
   exit 0
 fi
+
+cmd+=(--env "GH_TOKEN=${GH_TOKEN}" "$prompt")
 
 require_cmd paseo
 "${cmd[@]}"

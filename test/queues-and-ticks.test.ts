@@ -21,12 +21,28 @@ const makeFixtureEnv = (options: {
   eligibleIssues?: Array<{ number: number; createdAt: string; labels: Array<{ name: string }> }>
   openPrs?: Array<{ number: number; author: { login: string }; headRefName: string; body: string }>
   maxOpenPrs?: number
+  paseoRoles?: Record<string, Record<string, string>>
+  paseoConfig?: Record<string, unknown>
+  useCredentialDir?: boolean
 }) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ao-queues-'))
   tempDirs.push(dir)
 
   const binDir = path.join(dir, 'bin')
   fs.mkdirSync(binDir, { recursive: true })
+
+  let paseoConfigPath = ''
+  let credentialsDir = ''
+  if (options.paseoConfig) {
+    if (options.useCredentialDir) {
+      credentialsDir = path.join(dir, 'creds')
+      fs.mkdirSync(credentialsDir, { recursive: true })
+      fs.writeFileSync(path.join(credentialsDir, 'paseo-config'), JSON.stringify(options.paseoConfig))
+    } else {
+      paseoConfigPath = path.join(dir, 'paseo-config.json')
+      fs.writeFileSync(paseoConfigPath, JSON.stringify(options.paseoConfig))
+    }
+  }
 
   const statePath = path.join(dir, 'gh-state.json')
   const paseoLogPath = path.join(dir, 'paseo-calls.log')
@@ -95,7 +111,8 @@ printf '%s\n' "$*" >> ${JSON.stringify(paseoLogPath)}
     JSON.stringify({
       paseo: {
         host: '',
-        roles: {
+        config_path: paseoConfigPath,
+        roles: options.paseoRoles ?? {
           triage: { provider: 'mock/fast', thinking: 'medium', mode: '', wait_timeout: '5m' },
           worker: { provider: 'mock/coder', thinking: 'high', mode: '', wait_timeout: '15m' },
         },
@@ -146,10 +163,11 @@ printf '%s\n' "$*" >> ${JSON.stringify(paseoLogPath)}
     }),
   )
 
-  const env = {
+  const env: NodeJS.ProcessEnv = {
     ...process.env,
     PATH: `${binDir}:${process.env.PATH ?? ''}`,
     GH_TOKEN: 'ghs_stub_token',
+    ...(credentialsDir ? { CREDENTIALS_DIRECTORY: credentialsDir } : {}),
   }
 
   return { hostConfigPath, paseoLogPath, env }
@@ -226,6 +244,86 @@ describe('queue-triage & run-triage-tick', () => {
     expect(result.status, result.stderr).toBe(0)
     expect(result.stdout).toContain('queue empty')
     expect(fs.existsSync(paseoLogPath)).toBe(false)
+  })
+
+  it('redacts GH_TOKEN in dry-run and resolves Paseo agentProfiles via CREDENTIALS_DIRECTORY', () => {
+    const { hostConfigPath, paseoLogPath, env } = makeFixtureEnv({
+      projectItems: [
+        { status: 'Inbox', content: { type: 'Issue', repository: 'acme/demo', number: 42 } },
+      ],
+      issues: {
+        42: { state: 'OPEN', body: 'new issue body', author: { login: 'alice' } },
+      },
+      paseoRoles: {
+        triage: { profile: 'triage', wait_timeout: '8m' },
+        worker: { profile: 'worker', wait_timeout: '20m' },
+      },
+      paseoConfig: {
+        daemon: {
+          agentProfiles: [
+            {
+              id: 'triage',
+              name: 'Autonomous Triage',
+              provider: 'mock-provider',
+              model: 'fast-model',
+              modeId: 'full-access',
+              thinkingOptionId: 'medium',
+            },
+          ],
+        },
+      },
+      useCredentialDir: true,
+    })
+
+    const dryResult = spawnSync(
+      path.join(scriptsDir, 'run-triage-tick'),
+      ['--config', hostConfigPath, '--repo', 'demo', '--dry-run'],
+      { env, encoding: 'utf8' },
+    )
+
+    expect(dryResult.status, dryResult.stderr).toBe(0)
+    expect(dryResult.stdout).toContain('--provider mock-provider')
+    expect(dryResult.stdout).toContain('--model fast-model')
+    expect(dryResult.stdout).toContain('--mode full-access')
+    expect(dryResult.stdout).toContain('--thinking medium')
+    expect(dryResult.stdout).toContain('GH_TOKEN=REDACTED')
+    expect(dryResult.stdout).not.toContain('ghs_stub_token')
+    expect(fs.existsSync(paseoLogPath)).toBe(false)
+
+    const liveResult = spawnSync(
+      path.join(scriptsDir, 'run-triage-tick'),
+      ['--config', hostConfigPath, '--repo', 'demo'],
+      { env, encoding: 'utf8' },
+    )
+
+    expect(liveResult.status, liveResult.stderr).toBe(0)
+    const paseoCall = fs.readFileSync(paseoLogPath, 'utf8')
+    expect(paseoCall).toContain('--provider mock-provider --model fast-model')
+    expect(paseoCall).toContain('--env GH_TOKEN=ghs_stub_token')
+  })
+
+  it('fails loudly when configured Paseo agent profile is missing', () => {
+    const { hostConfigPath, env } = makeFixtureEnv({
+      projectItems: [
+        { status: 'Inbox', content: { type: 'Issue', repository: 'acme/demo', number: 42 } },
+      ],
+      issues: {
+        42: { state: 'OPEN', body: 'new issue body', author: { login: 'alice' } },
+      },
+      paseoRoles: {
+        triage: { profile: 'does-not-exist' },
+      },
+      paseoConfig: { daemon: { agentProfiles: [] } },
+    })
+
+    const result = spawnSync(
+      path.join(scriptsDir, 'run-triage-tick'),
+      ['--config', hostConfigPath, '--repo', 'demo', '--dry-run'],
+      { env, encoding: 'utf8' },
+    )
+
+    expect(result.status).not.toBe(0)
+    expect(result.stderr).toContain('paseo agent profile not found: does-not-exist')
   })
 })
 
@@ -307,5 +405,47 @@ describe('queue-worker & run-worker-tick', () => {
     expect(paseoCall).toContain('--new-workspace worktree')
     expect(paseoCall).toContain('--new-branch agent/issue-23')
     expect(paseoCall).toContain('--provider mock/coder')
+    expect(paseoCall).toContain('--env GH_TOKEN=ghs_stub_token')
+  })
+
+  it('resolves worker Paseo profile with slash-containing model ID and redacts dry-run token', () => {
+    const { hostConfigPath, paseoLogPath, env } = makeFixtureEnv({
+      projectItems: [
+        { status: 'Todo', content: { type: 'Issue', repository: 'acme/demo', number: 30 } },
+      ],
+      eligibleIssues: [
+        { number: 30, createdAt: '2026-12-01T00:00:00Z', labels: [{ name: 'agent/eligible' }] },
+      ],
+      paseoRoles: {
+        worker: { profile: 'worker', wait_timeout: '25m' },
+      },
+      paseoConfig: {
+        daemon: {
+          agentProfiles: [
+            {
+              id: 'worker',
+              name: 'Autonomous Worker',
+              provider: 'mock-runner',
+              model: 'upstream/coding-model',
+              thinkingOptionId: 'high',
+            },
+          ],
+        },
+      },
+    })
+
+    const dryResult = spawnSync(
+      path.join(scriptsDir, 'run-worker-tick'),
+      ['--config', hostConfigPath, '--repo', 'demo', '--dry-run'],
+      { env, encoding: 'utf8' },
+    )
+
+    expect(dryResult.status, dryResult.stderr).toBe(0)
+    expect(dryResult.stdout).toContain('--provider mock-runner')
+    expect(dryResult.stdout).toContain('--model upstream/coding-model')
+    expect(dryResult.stdout).toContain('--thinking high')
+    expect(dryResult.stdout).toContain('GH_TOKEN=REDACTED')
+    expect(dryResult.stdout).not.toContain('ghs_stub_token')
+    expect(fs.existsSync(paseoLogPath)).toBe(false)
   })
 })

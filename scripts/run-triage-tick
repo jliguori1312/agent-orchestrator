@@ -33,6 +33,11 @@ done
 [[ -n "$repo_slug" ]] || die "missing --repo <slug>"
 config_path="$(resolve_host_config "$config_path")"
 
+if [[ -z "${GH_TOKEN:-}" ]]; then
+  GH_TOKEN="$("${ORCHESTRATOR_ROOT}/scripts/gh-app-token" --config "$config_path" --repo "$repo_slug" --role triage)"
+  export GH_TOKEN
+fi
+
 issues_raw="$("${ORCHESTRATOR_ROOT}/scripts/queue-triage" --config "$config_path" --repo "$repo_slug")"
 if [[ -z "$issues_raw" ]]; then
   echo "triage-tick[${repo_slug}]: queue empty"
@@ -43,11 +48,13 @@ issue_csv="$(printf '%s\n' "$issues_raw" | paste -sd, -)"
 repo_full="$(repo_jq "$config_path" "$repo_slug" '.repo')"
 triage_dir="$(repo_jq "$config_path" "$repo_slug" '.triage_dir')"
 bot_login="$(repo_jq "$config_path" "$repo_slug" '.apps.triage.bot_login')"
-paseo_host="$(host_jq "$config_path" '.paseo.host // ""')"
-provider="$(host_jq "$config_path" '.paseo.roles.triage.provider')"
-thinking="$(host_jq "$config_path" '.paseo.roles.triage.thinking // ""')"
-mode="$(host_jq "$config_path" '.paseo.roles.triage.mode // ""')"
-wait_timeout="$(host_jq "$config_path" '.paseo.roles.triage.wait_timeout // "10m"')"
+paseo_host="$(host_jq_optional "$config_path" '.paseo.host' '')"
+role_cfg="$(resolve_paseo_role "$config_path" triage 10m)"
+provider="$(jq -r '.provider' <<<"$role_cfg")"
+model="$(jq -r '.model' <<<"$role_cfg")"
+thinking="$(jq -r '.thinking' <<<"$role_cfg")"
+mode="$(jq -r '.mode' <<<"$role_cfg")"
+wait_timeout="$(jq -r '.wait_timeout' <<<"$role_cfg")"
 
 prompt="$(cat <<EOF
 Follow AGENTS.md in your working directory (${triage_dir}/AGENTS.md).
@@ -58,8 +65,10 @@ Orchestrator root: ${ORCHESTRATOR_ROOT}
 Host config: ${config_path}
 Issues to triage in this run (oldest first): ${issue_csv}
 
-Mint your GitHub App token with:
-  export GH_TOKEN=\$(${ORCHESTRATOR_ROOT}/scripts/gh-app-token --config ${config_path} --repo ${repo_slug} --role triage)
+Authentication:
+- GH_TOKEN is already pre-injected in your environment with a scoped 1-hour triage GitHub App token. Use \`gh\` directly without running \`gh auth login\` and never print GH_TOKEN.
+- Only if GH_TOKEN is unset (manual runs outside systemd), mint one with:
+    export GH_TOKEN=\$(${ORCHESTRATOR_ROOT}/scripts/gh-app-token --config ${config_path} --repo ${repo_slug} --role triage)
 
 Triage only the listed issues, post or update one proposal comment per issue, then stop and print your summary line.
 EOF
@@ -68,6 +77,7 @@ EOF
 cmd=(paseo run)
 [[ -n "$paseo_host" ]] && cmd+=(--host "$paseo_host")
 cmd+=(--provider "$provider")
+[[ -n "$model" ]] && cmd+=(--model "$model")
 [[ -n "$thinking" ]] && cmd+=(--thinking "$thinking")
 [[ -n "$mode" ]] && cmd+=(--mode "$mode")
 [[ -n "$wait_timeout" ]] && cmd+=(--wait-timeout "$wait_timeout")
@@ -76,16 +86,18 @@ cmd+=(
   --title "Triage ${repo_slug}: #${issue_csv}"
   --label "track=autonomous-triage"
   --label "repo=${repo_slug}"
-  "$prompt"
 )
 
 if (( dry_run == 1 )); then
+  preview_cmd=("${cmd[@]}" --env "GH_TOKEN=REDACTED" "$prompt")
   echo "triage-tick[${repo_slug}]: dry-run issues=${issue_csv}"
   printf 'cmd:'
-  printf ' %q' "${cmd[@]}"
+  printf ' %q' "${preview_cmd[@]}"
   printf '\n'
   exit 0
 fi
+
+cmd+=(--env "GH_TOKEN=${GH_TOKEN}" "$prompt")
 
 require_cmd paseo
 "${cmd[@]}"

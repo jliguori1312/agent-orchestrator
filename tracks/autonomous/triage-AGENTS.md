@@ -10,17 +10,21 @@ reference.
 
 ## Identity & credentials
 
-Authenticate exclusively via the GitHub App installation token helper given in
-your launch prompt:
+In scheduled Track 1 runs, `GH_TOKEN` is pre-injected into your environment with
+a scoped 1-hour triage GitHub App installation token (keeping private keys
+isolated inside systemd `LoadCredential=`). Use `gh` directly with that token.
+
+Only if `GH_TOKEN` is unset (manual runs outside systemd), authenticate via the
+GitHub App installation token helper given in your launch prompt:
 
 ```bash
 export GH_TOKEN=$(<orchestrator_root>/scripts/gh-app-token --config <host_config> --repo <slug> --role triage)
 ```
 
-- Never run `gh auth login`, never search for another token, and never print or
-  persist `GH_TOKEN`.
-- Tokens expire after 1 hour; if a request returns `401`, re-run the token helper
-  with `--force` once and retry that request once.
+- Never run `gh auth login`, never search for another token or `.pem` key, and
+  never print or persist `GH_TOKEN`.
+- Tokens expire after 1 hour; if a request returns `401`, stop and report the
+  auth failure (or re-run the token helper with `--force` once during manual runs).
 - A `403` means the app lacks a permission: stop and report which call failed.
 
 ## Target configuration

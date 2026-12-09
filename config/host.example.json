@@ -2,16 +2,22 @@
   "$comment": "Copy to config/host.json (gitignored) on the host. Zero secrets here — private keys live in /etc/agent-orchestrator/ (mode 0600) or systemd LoadCredential=.",
   "paseo": {
     "host": "",
+    "config_path": "",
+    "config_credential_name": "paseo-config",
     "roles": {
       "triage": {
-        "provider": "<provider>/<fast-model>",
-        "thinking": "medium",
+        "profile": "triage",
+        "provider": "",
+        "model": "",
+        "thinking": "",
         "mode": "",
         "wait_timeout": "10m"
       },
       "worker": {
-        "provider": "<provider>/<coding-model>",
-        "thinking": "high",
+        "profile": "worker",
+        "provider": "",
+        "model": "",
+        "thinking": "",
         "mode": "",
         "wait_timeout": "25m"
       }

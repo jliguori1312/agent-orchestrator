@@ -31,6 +31,94 @@ host_jq() {
   jq -er "$expr" "$@" "$config"
 }
 
+host_jq_optional() {
+  local config="$1"
+  local expr="$2"
+  local fallback="${3:-}"
+  local out
+  if out="$(jq -er "($expr) // empty" "$config" 2>/dev/null)"; then
+    printf '%s\n' "$out"
+  else
+    printf '%s\n' "$fallback"
+  fi
+}
+
+resolve_paseo_config_path() {
+  local config="$1"
+  local cred_name configured_path default_path
+
+  cred_name="$(host_jq_optional "$config" '.paseo.config_credential_name' 'paseo-config')"
+  if [[ -n "${CREDENTIALS_DIRECTORY:-}" && -n "$cred_name" && -r "${CREDENTIALS_DIRECTORY}/${cred_name}" ]]; then
+    printf '%s\n' "${CREDENTIALS_DIRECTORY}/${cred_name}"
+    return 0
+  fi
+
+  configured_path="$(host_jq_optional "$config" '.paseo.config_path' '')"
+  if [[ -n "$configured_path" ]]; then
+    [[ -r "$configured_path" ]] || die "paseo config not readable: ${configured_path}"
+    printf '%s\n' "$configured_path"
+    return 0
+  fi
+
+  default_path="${PASEO_HOME:-${HOME:-}/.paseo}/config.json"
+  if [[ -r "$default_path" ]]; then
+    printf '%s\n' "$default_path"
+    return 0
+  fi
+
+  die "paseo config not found (checked CREDENTIALS_DIRECTORY/${cred_name}, paseo.config_path, and ${default_path})"
+}
+
+# Resolve Paseo run settings for a role (triage|worker) as a JSON object:
+#   {"provider":"...","model":"...","thinking":"...","mode":"...","wait_timeout":"..."}
+# When .paseo.roles.<role>.profile is set, loads provider/model/modeId/thinkingOptionId
+# from Paseo's daemon.agentProfiles (or top-level agentProfiles), with any non-empty
+# explicit fields in host.json taking precedence.
+resolve_paseo_role() {
+  local config="$1"
+  local role="$2"
+  local default_timeout="${3:-10m}"
+
+  local role_json profile_id paseo_cfg profile_json resolved
+  role_json="$(jq -ec --arg role "$role" '.paseo.roles[$role] // empty' "$config")" \
+    || die "missing .paseo.roles.${role} in ${config}"
+
+  profile_id="$(jq -r '.profile // ""' <<<"$role_json")"
+  profile_json='{}'
+  if [[ -n "$profile_id" ]]; then
+    paseo_cfg="$(resolve_paseo_config_path "$config")"
+    profile_json="$(
+      jq -ec --arg id "$profile_id" '
+        ((.daemon.agentProfiles // .agentProfiles // [])
+          | map(select(.id == $id or .name == $id))
+          | first) // empty
+      ' "$paseo_cfg"
+    )" || die "paseo agent profile not found: ${profile_id} (in ${paseo_cfg})"
+  fi
+
+  resolved="$(
+    jq -nc \
+      --argjson role "$role_json" \
+      --argjson prof "$profile_json" \
+      --arg default_timeout "$default_timeout" '
+      def first_non_empty($a; $b):
+        if ($a // "") != "" then $a else ($b // "") end;
+      {
+        provider: first_non_empty($role.provider; $prof.provider),
+        model: first_non_empty($role.model; $prof.model),
+        thinking: first_non_empty($role.thinking; $prof.thinkingOptionId),
+        mode: first_non_empty($role.mode; $prof.modeId),
+        wait_timeout: first_non_empty($role.wait_timeout; $default_timeout)
+      }
+    '
+  )"
+
+  [[ -n "$(jq -r '.provider' <<<"$resolved")" ]] \
+    || die "missing provider for paseo role '${role}' (set provider or profile in ${config})"
+
+  printf '%s\n' "$resolved"
+}
+
 repo_jq() {
   local config="$1"
   local slug="$2"

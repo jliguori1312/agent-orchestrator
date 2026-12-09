@@ -21,8 +21,22 @@ enabling the templated timers for its `<repo-slug>`.
    - Never run `gh auth login` as a human user on this host.
 4. **Host config:** Copy `config/host.example.json` to
    `/opt/agent-orchestrator/config/host.json` and fill in repo slugs, app IDs,
-   installation IDs, bot logins, and Paseo provider/model choices.
-5. **Paseo daemon:** Bind only to WireGuard/Tailscale or localhost (never
+   installation IDs, bot logins, and Paseo profile IDs (or explicit
+   provider/model choices). Each tick mints its scoped 1-hour installation token
+   inside systemd (`LoadCredential=`) and injects it into Paseo via
+   `--env GH_TOKEN=...`, so private keys stay `root:root` `0600` and the LLM
+   agent never reads `.pem` files.
+5. **Optional Paseo profile drop-in (`ProtectHome=yes`):** If `host.json` uses
+   `paseo.roles.<role>.profile` to resolve models from Paseo's
+   `daemon.agentProfiles`, add a host-specific systemd drop-in pointing
+   `LoadCredential=paseo-config:` at your Paseo daemon user's `config.json`:
+   ```ini
+   # /etc/systemd/system/agent-triage@.service.d/paseo-config.conf
+   # (and identically for agent-worker@.service.d/paseo-config.conf)
+   [Service]
+   LoadCredential=paseo-config:/home/<paseo-user>/.paseo/config.json
+   ```
+6. **Paseo daemon:** Bind only to WireGuard/Tailscale or localhost (never
    `0.0.0.0`) with daemon auth enabled, then register from your primary box:
    ```bash
    paseo --host localhost:6768 host add <lxc-vpn-ip>:6768 --label autonomous
