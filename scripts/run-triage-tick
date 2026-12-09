@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# Track 1 systemd tick entrypoint for autonomous triage.
+# Runs the zero-LLM-cost queue pre-check first; only calls `paseo run` if issues
+# actually need triage.
+#
+# Usage:
+#   run-triage-tick --config config/host.json --repo <slug> [--dry-run]
+
+set -euo pipefail
+
+# shellcheck source=lib/common.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
+
+require_cmd jq
+
+config_path=""
+repo_slug=""
+dry_run=0
+
+while (($# > 0)); do
+  case "$1" in
+    --config) config_path="$2"; shift 2 ;;
+    --repo) repo_slug="$2"; shift 2 ;;
+    --dry-run) dry_run=1; shift ;;
+    -h|--help)
+      sed -n '2,9p' "$0"
+      exit 0
+      ;;
+    *) die "unknown argument: $1" ;;
+  esac
+done
+
+[[ -n "$repo_slug" ]] || die "missing --repo <slug>"
+config_path="$(resolve_host_config "$config_path")"
+
+issues_raw="$("${ORCHESTRATOR_ROOT}/scripts/queue-triage" --config "$config_path" --repo "$repo_slug")"
+if [[ -z "$issues_raw" ]]; then
+  echo "triage-tick[${repo_slug}]: queue empty"
+  exit 0
+fi
+
+issue_csv="$(printf '%s\n' "$issues_raw" | paste -sd, -)"
+repo_full="$(repo_jq "$config_path" "$repo_slug" '.repo')"
+triage_dir="$(repo_jq "$config_path" "$repo_slug" '.triage_dir')"
+bot_login="$(repo_jq "$config_path" "$repo_slug" '.apps.triage.bot_login')"
+paseo_host="$(host_jq "$config_path" '.paseo.host // ""')"
+provider="$(host_jq "$config_path" '.paseo.roles.triage.provider')"
+thinking="$(host_jq "$config_path" '.paseo.roles.triage.thinking // ""')"
+mode="$(host_jq "$config_path" '.paseo.roles.triage.mode // ""')"
+wait_timeout="$(host_jq "$config_path" '.paseo.roles.triage.wait_timeout // "10m"')"
+
+prompt="$(cat <<EOF
+Follow AGENTS.md in your working directory (${triage_dir}/AGENTS.md).
+
+Target repository: ${repo_full} (slug: ${repo_slug})
+Bot login: ${bot_login}
+Orchestrator root: ${ORCHESTRATOR_ROOT}
+Host config: ${config_path}
+Issues to triage in this run (oldest first): ${issue_csv}
+
+Mint your GitHub App token with:
+  export GH_TOKEN=\$(${ORCHESTRATOR_ROOT}/scripts/gh-app-token --config ${config_path} --repo ${repo_slug} --role triage)
+
+Triage only the listed issues, post or update one proposal comment per issue, then stop and print your summary line.
+EOF
+)"
+
+cmd=(paseo run)
+[[ -n "$paseo_host" ]] && cmd+=(--host "$paseo_host")
+cmd+=(--provider "$provider")
+[[ -n "$thinking" ]] && cmd+=(--thinking "$thinking")
+[[ -n "$mode" ]] && cmd+=(--mode "$mode")
+[[ -n "$wait_timeout" ]] && cmd+=(--wait-timeout "$wait_timeout")
+cmd+=(
+  --cwd "$triage_dir"
+  --title "Triage ${repo_slug}: #${issue_csv}"
+  --label "track=autonomous-triage"
+  --label "repo=${repo_slug}"
+  "$prompt"
+)
+
+if (( dry_run == 1 )); then
+  echo "triage-tick[${repo_slug}]: dry-run issues=${issue_csv}"
+  printf 'cmd:'
+  printf ' %q' "${cmd[@]}"
+  printf '\n'
+  exit 0
+fi
+
+require_cmd paseo
+"${cmd[@]}"

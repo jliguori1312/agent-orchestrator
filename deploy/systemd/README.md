@@ -1,54 +1,67 @@
-# systemd units
+# systemd deployment (isolated autonomous LXC)
 
-Host-side units for the orchestrator's ~5-minute tick. They implement
-[ADR-0004](../../docs/adr/0004-run-orchestrator-as-hardened-system-unit.md): a
-**system** unit under PID 1 running as a dedicated unprivileged user — no user
-units, no `loginctl enable-linger`.
-
-## Install
-
-```bash
-sudo install -m 0644 agent-orchestrator.service agent-orchestrator.timer /etc/systemd/system/
-sudo systemd-analyze verify /etc/systemd/system/agent-orchestrator.service /etc/systemd/system/agent-orchestrator.timer
-sudo systemctl daemon-reload
-sudo systemctl enable --now agent-orchestrator.timer
-```
-
-Until M1's entrypoint exists, `ExecStart` points at a placeholder
-(`dist/main.js`); leave the timer disabled or expect one failed unit per tick.
-The M0 exit criterion is `verify.sh` green in-host, not the orchestrator
-running.
-
-The service runs the compiled entrypoint, so build once (and rebuild on every
-deploy) from the checkout:
-
-```bash
-pnpm install --frozen-lockfile
-pnpm build          # emits dist/main.js — the ExecStart target
-```
+Template units (`@<repo-slug>`) for Track 1 autonomous runs. Onboarding another
+target repository only requires adding an entry to `config/host.json` and
+enabling the templated timers for its `<repo-slug>`.
 
 ## Prerequisites
 
-- Unprivileged service user `agent-orchestrator` (no login), owning
-  `/var/lib/agent-orchestrator`.
-- `/etc/agent-orchestrator/` (`root:root`, mode 0700) holding the secret files
-  `app.pem`, `<provider>.key`, and `cloudflare.token` (each `root:root` mode
-  0600), loaded via `LoadCredential=` — not environment variables. The model
-  key file follows `model.provider`: name it `<provider>.key` and load it as
-  the credential `<provider>-key`.
-- `orchestrator.jsonc` (gitignored) in the code checkout, holding the non-secret
-  config (targets, GitHub App IDs, models, workspace, verify command).
-- The target repo cloned **read-only** at `<workspace.root>/<repo-name>` (M1
-  substrate: the tick's read-only sessions inspect this checkout). C4 owns the
-  writable worktree lifecycle in M2; the tick treats a missing clone as a hard
-  error.
-- Node 24 installed **system-wide** so `/usr/bin/node` resolves (a `nvm`-only
-  Node is invisible to systemd).
+1. **System packages on the LXC:** `bash`, `git`, `gh`, `jq`, `openssl`, `curl`,
+   `node` (≥ 24), `pnpm`, and `paseo`.
+2. **Unprivileged users** (no login shell, no sudo):
+   - `agent-sync` — owns `/var/lib/agent-orchestrator/triage/<slug>/repo`
+     (read-only to `agent-triage`, refreshed by `agent-repo-sync@.timer`).
+   - `agent-triage` — runs `agent-triage@.timer` (proposals only; zero code push).
+   - `agent-worker` — runs `agent-worker@.timer` (worktree Draft PRs; zero
+     deploy/cloud secrets).
+3. **Private keys** (`root:root`, `/etc/agent-orchestrator` mode `0700`, files
+   mode `0600`, loaded via systemd `LoadCredential=`):
+   - `/etc/agent-orchestrator/triage-app.pem`
+   - `/etc/agent-orchestrator/worker-app.pem`
+   - Never run `gh auth login` as a human user on this host.
+4. **Host config:** Copy `config/host.example.json` to
+   `/opt/agent-orchestrator/config/host.json` and fill in repo slugs, app IDs,
+   installation IDs, bot logins, and Paseo provider/model choices.
+5. **Paseo daemon:** Bind only to WireGuard/Tailscale or localhost (never
+   `0.0.0.0`) with daemon auth enabled, then register from your primary box:
+   ```bash
+   paseo --host localhost:6768 host add <lxc-vpn-ip>:6768 --label autonomous
+   ```
 
-## Inspect
+## Install units
 
 ```bash
-sudo systemctl status agent-orchestrator.timer
-sudo systemctl list-timers agent-orchestrator.timer
-journalctl -u agent-orchestrator.service -f
+sudo install -m 0644 deploy/systemd/*.service deploy/systemd/*.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+```
+
+## Dry-run before enabling timers
+
+```bash
+# 1. Verify token minting
+sudo -u agent-triage /opt/agent-orchestrator/scripts/gh-app-token \
+  --config /opt/agent-orchestrator/config/host.json --repo <slug> --role triage | wc -c
+
+# 2. Verify zero-token queue checks and planned Paseo commands
+/opt/agent-orchestrator/scripts/run-triage-tick --repo <slug> --dry-run
+/opt/agent-orchestrator/scripts/run-worker-tick --repo <slug> --dry-run
+```
+
+## Enable per repository
+
+```bash
+# Start with triage only:
+sudo systemctl enable --now agent-repo-sync@<slug>.timer
+sudo systemctl enable --now agent-triage@<slug>.timer
+
+# Enable autonomous Draft PRs when ready:
+sudo systemctl enable --now agent-worker@<slug>.timer
+```
+
+## Inspect logs
+
+```bash
+systemctl list-timers 'agent-*'
+journalctl -u 'agent-triage@<slug>.service' -n 50 --no-pager
+journalctl -u 'agent-worker@<slug>.service' -n 50 --no-pager
 ```

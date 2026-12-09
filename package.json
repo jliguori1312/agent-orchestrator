@@ -1,12 +1,10 @@
 {
   "name": "agent-orchestrator",
-  "version": "0.1.0",
-  "description": "Self-hosted, human-merged agent orchestrator (Pi + gh + git worktrees).",
+  "version": "0.2.0",
+  "description": "Repo-agnostic Paseo two-track agent orchestration toolkit (autonomous backlog runner + supervised epic SOP).",
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
-    "start": "node dist/main.js",
     "typecheck": "tsc --noEmit",
-    "lint": "eslint .",
+    "lint": "bash -n scripts/lib/common.sh scripts/gh-app-token scripts/check-protected-paths scripts/queue-triage scripts/queue-worker scripts/run-triage-tick scripts/run-worker-tick scripts/sync-triage-clone && eslint .",
     "test": "vitest run"
   },
   "keywords": [],
@@ -21,7 +19,6 @@
   },
   "packageManager": "pnpm@12.11.2",
   "type": "module",
-  "packageManager": "pnpm@12.11.2",
   "engines": {
     "node": ">=24"
   },

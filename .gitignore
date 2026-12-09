@@ -6,17 +6,17 @@
 /build
 *.tsbuildinfo
 
-# local env — templates only are committed
+# local env
 .env
 .env.*
-!.env.example
 
 # secrets
 *.pem
 *.key
+*.token
 
-# host config (may contain provider/model/paths); template is committed
-orchestrator.jsonc
+# host config (contains repo bindings, app IDs, provider/model choices); template is committed
+config/host.json
 
 # orchestrator runtime
 /.pi-session/

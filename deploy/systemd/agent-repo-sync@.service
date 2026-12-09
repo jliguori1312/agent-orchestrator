@@ -1,0 +1,25 @@
+# Refreshes the read-only triage reference clone as a separate owner user so
+# the triage agent user cannot modify its reference repository or scripts.
+
+[Unit]
+Description=Sync read-only triage reference clone (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=agent-sync
+Group=agent-sync
+WorkingDirectory=/opt/agent-orchestrator
+LoadCredential=triage-app-key:/etc/agent-orchestrator/triage-app.pem
+Environment=AGENT_ORCHESTRATOR_CONFIG=/opt/agent-orchestrator/config/host.json
+ExecStart=/opt/agent-orchestrator/scripts/sync-triage-clone --repo %i
+TimeoutStartSec=5min
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/agent-orchestrator/triage/%i /run/agent-orchestrator
+CapabilityBoundingSet=
+UMask=0022

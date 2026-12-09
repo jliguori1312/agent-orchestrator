@@ -1,0 +1,50 @@
+# .github/agent.yml — Target repository policy for autonomous & supervised agents.
+# Copy into a target repo and customize the repo-specific fields below.
+# No secrets or model names live in this file.
+
+schema_version: 1
+
+repo: owner/example-repo
+base_branch: main
+
+# Reference docs the agents should read for codebase conventions.
+conventions:
+  - AGENTS.md
+
+# Track 1 (Autonomous): hard prohibition. Track 2 (Supervised): treated as sensitive.
+protected_paths_file: scripts/agent/protected-paths.txt
+
+# Verification commands:
+# - autonomous: runs on the isolated LXC without deploy/cloud credentials.
+# - supervised: full gate (e.g. typegen + tests) run on a dev host.
+verify:
+  autonomous: pnpm typecheck && pnpm test
+  supervised: ./scripts/agent/verify.sh
+
+# Track 1 hard caps (exceeding any cap aborts to needs-human).
+guardrails:
+  max_diff_lines: 300
+  max_diff_files: 10
+  max_open_prs: 2
+  allow_migrations: false
+  allow_new_dependencies: false
+
+# Triage proposal schema (used by tracks/autonomous/triage-AGENTS.md).
+triage:
+  queue_source: project # "project" (GitHub Projects v2) or "label"
+  inbox_status: Inbox
+  todo_status: Todo
+  backlog_status: Backlog
+  allowed_types:
+    - Feature
+    - Bug
+    - Task
+  allowed_areas:
+    - Backend
+    - Frontend
+    - Platform
+  off_board_exceptions: [] # e.g. [517] for Renovate dependency dashboard
+  never_propose_fields:
+    - Horizon
+    - Priority
+    - Done
