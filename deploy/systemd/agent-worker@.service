@@ -17,6 +17,7 @@ Group=agent-worker
 WorkingDirectory=/opt/agent-orchestrator
 LoadCredential=worker-app-key:/etc/agent-orchestrator/worker-app.pem
 Environment=AGENT_ORCHESTRATOR_CONFIG=/opt/agent-orchestrator/config/host.json
+Environment=PASEO_HOME=/tmp/paseo-client
 ExecStart=/opt/agent-orchestrator/scripts/run-worker-tick --repo %i
 TimeoutStartSec=30min
 

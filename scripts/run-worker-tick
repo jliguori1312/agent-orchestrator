@@ -113,4 +113,4 @@ fi
 cmd+=(--env "GH_TOKEN=${GH_TOKEN}" "$prompt")
 
 require_cmd paseo
-"${cmd[@]}"
+run_and_archive_paseo "$paseo_host" "${cmd[@]}"

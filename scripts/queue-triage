@@ -89,7 +89,8 @@ for issue_num in $candidate_numbers; do
     continue
   fi
 
-  body_sha="$(jq -r '.body // ""' <<<"$issue_json" | sha256_stdin)"
+  body_sha_exact="$(jq -j '.body // ""' <<<"$issue_json" | sha256_stdin)"
+  body_sha_nl="$(jq -r '.body // ""' <<<"$issue_json" | sha256_stdin)"
   bot_comment="$(
     gh api "repos/${repo_full}/issues/${issue_num}/comments" \
       --jq "[.[] | select(.user.login == \"${bot_login}\")] | last | .body // \"\""
@@ -100,8 +101,10 @@ for issue_num in $candidate_numbers; do
     if [[ "$bot_comment" != *"<!-- agent-triage:v1"* ]]; then
       continue
     fi
-    # Skip when the body hash matches the already-posted triage proposal.
-    if [[ "$bot_comment" == *"<!-- agent-triage:v1 body:${body_sha} -->"* ]]; then
+    # Skip when the body hash matches the already-posted triage proposal
+    # (accept both exact `jq -j` hash and legacy trailing-newline `jq -r` hash).
+    if [[ "$bot_comment" == *"<!-- agent-triage:v1 body:${body_sha_exact} -->"* \
+      || "$bot_comment" == *"<!-- agent-triage:v1 body:${body_sha_nl} -->"* ]]; then
       continue
     fi
   fi

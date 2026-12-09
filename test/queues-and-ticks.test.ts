@@ -13,6 +13,9 @@ const tempDirs: string[] = []
 const sha256 = (value: string) =>
   crypto.createHash('sha256').update(`${value}\n`).digest('hex')
 
+const sha256Exact = (value: string) =>
+  crypto.createHash('sha256').update(value).digest('hex')
+
 const makeFixtureEnv = (options: {
   queueMode?: 'project' | 'label'
   projectItems?: unknown[]
@@ -24,6 +27,9 @@ const makeFixtureEnv = (options: {
   paseoRoles?: Record<string, Record<string, string>>
   paseoConfig?: Record<string, unknown>
   useCredentialDir?: boolean
+  paseoHost?: string
+  paseoRunOutput?: string
+  paseoRunExitCode?: number
 }) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ao-queues-'))
   tempDirs.push(dir)
@@ -102,6 +108,10 @@ process.exit(1)
 
   const fakePaseo = `#!/usr/bin/env bash
 printf '%s\n' "$*" >> ${JSON.stringify(paseoLogPath)}
+if [[ "\${1:-}" == "run" ]]; then
+  ${options.paseoRunOutput ? `printf '%s\\n' ${JSON.stringify(options.paseoRunOutput)}` : ':'}
+  exit ${String(options.paseoRunExitCode ?? 0)}
+fi
 `
   fs.writeFileSync(path.join(binDir, 'paseo'), fakePaseo, { mode: 0o755 })
 
@@ -110,7 +120,7 @@ printf '%s\n' "$*" >> ${JSON.stringify(paseoLogPath)}
     hostConfigPath,
     JSON.stringify({
       paseo: {
-        host: '',
+        host: options.paseoHost ?? '',
         config_path: paseoConfigPath,
         roles: options.paseoRoles ?? {
           triage: { provider: 'mock/fast', thinking: 'medium', mode: '', wait_timeout: '5m' },
@@ -324,6 +334,83 @@ describe('queue-triage & run-triage-tick', () => {
 
     expect(result.status).not.toBe(0)
     expect(result.stderr).toContain('paseo agent profile not found: does-not-exist')
+  })
+
+  it('skips issues whose triage marker matches exact body SHA-256 without trailing newline', () => {
+    const body = 'exact body without extra newline'
+    const { hostConfigPath, env } = makeFixtureEnv({
+      projectItems: [
+        { status: 'Inbox', content: { type: 'Issue', repository: 'acme/demo', number: 50 } },
+        { status: 'Inbox', content: { type: 'Issue', repository: 'acme/demo', number: 51 } },
+      ],
+      issues: {
+        50: { state: 'OPEN', body, author: { login: 'alice' } },
+        51: { state: 'OPEN', body: 'untriaged issue', author: { login: 'bob' } },
+      },
+      comments: {
+        50: [
+          {
+            user: { login: 'demo-triage[bot]' },
+            body: `<!-- agent-triage:v1 body:${sha256Exact(body)} -->\nProposal`,
+          },
+        ],
+      },
+    })
+
+    const result = spawnSync(
+      path.join(scriptsDir, 'queue-triage'),
+      ['--config', hostConfigPath, '--repo', 'demo'],
+      { env, encoding: 'utf8' },
+    )
+
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.stdout.trim().split('\n')).toEqual(['51'])
+  })
+
+  it('archives the Paseo session after a successful tick and leaves failed sessions unarchived', () => {
+    const agentUuid = '5afc7ac0-5c0f-49fd-811f-ee579104e878'
+    const okEnv = makeFixtureEnv({
+      paseoHost: '10.0.0.2:6767',
+      paseoRunOutput: `AGENT ID STATUS\n${agentUuid} completed`,
+      projectItems: [
+        { status: 'Inbox', content: { type: 'Issue', repository: 'acme/demo', number: 60 } },
+      ],
+      issues: {
+        60: { state: 'OPEN', body: 'needs triage', author: { login: 'alice' } },
+      },
+    })
+
+    const okResult = spawnSync(
+      path.join(scriptsDir, 'run-triage-tick'),
+      ['--config', okEnv.hostConfigPath, '--repo', 'demo'],
+      { env: okEnv.env, encoding: 'utf8' },
+    )
+
+    expect(okResult.status, okResult.stderr).toBe(0)
+    const okLog = fs.readFileSync(okEnv.paseoLogPath, 'utf8')
+    expect(okLog).toContain(`archive --host 10.0.0.2:6767 ${agentUuid}`)
+
+    const failEnv = makeFixtureEnv({
+      paseoHost: '10.0.0.2:6767',
+      paseoRunOutput: `${agentUuid} failed`,
+      paseoRunExitCode: 1,
+      projectItems: [
+        { status: 'Inbox', content: { type: 'Issue', repository: 'acme/demo', number: 61 } },
+      ],
+      issues: {
+        61: { state: 'OPEN', body: 'needs triage', author: { login: 'alice' } },
+      },
+    })
+
+    const failResult = spawnSync(
+      path.join(scriptsDir, 'run-triage-tick'),
+      ['--config', failEnv.hostConfigPath, '--repo', 'demo'],
+      { env: failEnv.env, encoding: 'utf8' },
+    )
+
+    expect(failResult.status).toBe(1)
+    const failLog = fs.readFileSync(failEnv.paseoLogPath, 'utf8')
+    expect(failLog).not.toContain('archive ')
   })
 })
 
