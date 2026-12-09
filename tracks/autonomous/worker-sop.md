@@ -25,15 +25,20 @@ human reviews and merges every PR.
 
 ## Identity & credentials
 
-Authenticate with the worker GitHub App token helper provided in your launch
-prompt:
+In scheduled Track 1 runs, `GH_TOKEN` is pre-injected into your environment with
+a scoped 1-hour worker GitHub App installation token (keeping private keys
+isolated inside systemd `LoadCredential=`). Use `gh` and `git push` with
+`${GH_TOKEN}` directly.
+
+Only if `GH_TOKEN` is unset (manual runs outside systemd), authenticate with the
+worker GitHub App token helper provided in your launch prompt:
 
 ```bash
 export GH_TOKEN=$(<orchestrator_root>/scripts/gh-app-token --config <host_config> --repo <slug> --role worker)
 ```
 
-Never print `GH_TOKEN`, never run `gh auth login`, and never expect cloud or
-deploy credentials on this host.
+Never print `GH_TOKEN`, never run `gh auth login`, never search for `.pem` keys,
+and never expect cloud or deploy credentials on this host.
 
 ## Execution loop (Lightweight mode)
 
