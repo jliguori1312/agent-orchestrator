@@ -25,9 +25,10 @@ scripts/
   queue-triage                       # $0 pre-check for untriaged Inbox issues (skips fresh body hashes)
   queue-worker                       # $0 pre-check enforcing open-PR WIP cap + Todo/agent/eligible filter
   check-protected-paths              # Mechanical glob check against target repo's protected-paths.txt
-  run-triage-tick                    # systemd entrypoint: queue-triage → paseo run
-  run-worker-tick                    # systemd entrypoint: queue-worker → paseo run (worktree)
+  run-triage-tick                    # systemd entrypoint: queue-triage → paseo run → archive workspace
+  run-worker-tick                    # systemd entrypoint: queue-worker → sync-worker-clone → paseo run → archive worktree
   sync-triage-clone                  # Refreshes read-only reference clone as a separate owner user
+  sync-worker-clone                  # Seeds or fetches latest origin/<base> for the worker base clone
 tracks/
   autonomous/triage-AGENTS.md        # Triage context file (rooted outside target clone)
   autonomous/worker-sop.md           # Unattended worker SOP (Lightweight mode, hard caps, abort-to-needs-human)

@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -9,6 +9,30 @@ const repoRoot = path.resolve(import.meta.dirname, '..')
 const scriptsDir = path.join(repoRoot, 'scripts')
 
 const tempDirs: string[] = []
+
+const createLocalBareOrigin = (dir: string) => {
+  const bareDir = path.join(dir, 'origin.git')
+  const seedDir = path.join(dir, 'seed')
+  execFileSync('git', ['init', '--bare', '-b', 'main', bareDir], { encoding: 'utf8' })
+  execFileSync('git', ['init', '-b', 'main', seedDir], { encoding: 'utf8' })
+  execFileSync('git', ['-C', seedDir, 'config', 'user.email', 'test@example.com'])
+  execFileSync('git', ['-C', seedDir, 'config', 'user.name', 'Test'])
+  fs.writeFileSync(path.join(seedDir, 'README.md'), 'initial\n')
+  execFileSync('git', ['-C', seedDir, 'add', '.'])
+  execFileSync('git', ['-C', seedDir, 'commit', '-m', 'init'])
+  execFileSync('git', ['-C', seedDir, 'remote', 'add', 'origin', bareDir])
+  execFileSync('git', ['-C', seedDir, 'push', '-u', 'origin', 'main'])
+
+  const pushCommit = (filename: string, content: string, message: string) => {
+    fs.writeFileSync(path.join(seedDir, filename), content)
+    execFileSync('git', ['-C', seedDir, 'add', filename])
+    execFileSync('git', ['-C', seedDir, 'commit', '-m', message])
+    execFileSync('git', ['-C', seedDir, 'push', 'origin', 'main'])
+    return execFileSync('git', ['-C', seedDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+  }
+
+  return { bareDir, pushCommit }
+}
 
 const sha256 = (value: string) =>
   crypto.createHash('sha256').update(`${value}\n`).digest('hex')
@@ -29,10 +53,14 @@ const makeFixtureEnv = (options: {
   useCredentialDir?: boolean
   paseoHost?: string
   paseoRunOutput?: string
+  paseoRunStderr?: string
   paseoRunExitCode?: number
+  seedLocalOrigin?: boolean
 }) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ao-queues-'))
   tempDirs.push(dir)
+
+  const localOrigin = options.seedLocalOrigin ? createLocalBareOrigin(dir) : null
 
   const binDir = path.join(dir, 'bin')
   fs.mkdirSync(binDir, { recursive: true })
@@ -109,6 +137,7 @@ process.exit(1)
   const fakePaseo = `#!/usr/bin/env bash
 printf '%s\n' "$*" >> ${JSON.stringify(paseoLogPath)}
 if [[ "\${1:-}" == "run" ]]; then
+  ${options.paseoRunStderr ? `printf '%s\\n' ${JSON.stringify(options.paseoRunStderr)} >&2` : ':'}
   ${options.paseoRunOutput ? `printf '%s\\n' ${JSON.stringify(options.paseoRunOutput)}` : ':'}
   exit ${String(options.paseoRunExitCode ?? 0)}
 fi
@@ -178,9 +207,16 @@ fi
     PATH: `${binDir}:${process.env.PATH ?? ''}`,
     GH_TOKEN: 'ghs_stub_token',
     ...(credentialsDir ? { CREDENTIALS_DIRECTORY: credentialsDir } : {}),
+    ...(localOrigin ? { AGENT_ORCHESTRATOR_GIT_REMOTE_URL: localOrigin.bareDir } : {}),
   }
 
-  return { hostConfigPath, paseoLogPath, env }
+  return {
+    hostConfigPath,
+    paseoLogPath,
+    cloneDir: path.join(dir, 'repos', 'demo'),
+    localOrigin,
+    env,
+  }
 }
 
 afterEach(() => {
@@ -367,10 +403,13 @@ describe('queue-triage & run-triage-tick', () => {
     expect(result.stdout.trim().split('\n')).toEqual(['51'])
   })
 
-  it('archives the Paseo session after a successful tick and leaves failed sessions unarchived', () => {
+  it('archives the Paseo workspace on success (falling back to agent archive) and leaves failures unarchived', () => {
     const agentUuid = '5afc7ac0-5c0f-49fd-811f-ee579104e878'
-    const okEnv = makeFixtureEnv({
+    const workspaceId = 'wks_11223344aabbccdd'
+
+    const wsEnv = makeFixtureEnv({
       paseoHost: '10.0.0.2:6767',
+      paseoRunStderr: `Created workspace ${workspaceId} - triage`,
       paseoRunOutput: `AGENT ID STATUS\n${agentUuid} completed`,
       projectItems: [
         { status: 'Inbox', content: { type: 'Issue', repository: 'acme/demo', number: 60 } },
@@ -380,18 +419,41 @@ describe('queue-triage & run-triage-tick', () => {
       },
     })
 
-    const okResult = spawnSync(
+    const wsResult = spawnSync(
       path.join(scriptsDir, 'run-triage-tick'),
-      ['--config', okEnv.hostConfigPath, '--repo', 'demo'],
-      { env: okEnv.env, encoding: 'utf8' },
+      ['--config', wsEnv.hostConfigPath, '--repo', 'demo'],
+      { env: wsEnv.env, encoding: 'utf8' },
     )
 
-    expect(okResult.status, okResult.stderr).toBe(0)
-    const okLog = fs.readFileSync(okEnv.paseoLogPath, 'utf8')
-    expect(okLog).toContain(`archive --host 10.0.0.2:6767 ${agentUuid}`)
+    expect(wsResult.status, wsResult.stderr).toBe(0)
+    const wsLog = fs.readFileSync(wsEnv.paseoLogPath, 'utf8')
+    expect(wsLog).toContain(`workspace archive --host 10.0.0.2:6767 ${workspaceId}`)
+    expect(wsLog).not.toContain('--force')
+
+    const fallbackEnv = makeFixtureEnv({
+      paseoHost: '10.0.0.2:6767',
+      paseoRunOutput: `AGENT ID STATUS\n${agentUuid} completed`,
+      projectItems: [
+        { status: 'Inbox', content: { type: 'Issue', repository: 'acme/demo', number: 62 } },
+      ],
+      issues: {
+        62: { state: 'OPEN', body: 'needs triage', author: { login: 'alice' } },
+      },
+    })
+
+    const fallbackResult = spawnSync(
+      path.join(scriptsDir, 'run-triage-tick'),
+      ['--config', fallbackEnv.hostConfigPath, '--repo', 'demo'],
+      { env: fallbackEnv.env, encoding: 'utf8' },
+    )
+
+    expect(fallbackResult.status, fallbackResult.stderr).toBe(0)
+    const fallbackLog = fs.readFileSync(fallbackEnv.paseoLogPath, 'utf8')
+    expect(fallbackLog).toContain(`archive --host 10.0.0.2:6767 ${agentUuid}`)
 
     const failEnv = makeFixtureEnv({
       paseoHost: '10.0.0.2:6767',
+      paseoRunStderr: `Created workspace ${workspaceId} - triage\nfatal error`,
       paseoRunOutput: `${agentUuid} failed`,
       paseoRunExitCode: 1,
       projectItems: [
@@ -409,6 +471,7 @@ describe('queue-triage & run-triage-tick', () => {
     )
 
     expect(failResult.status).toBe(1)
+    expect(failResult.stdout).toContain('fatal error')
     const failLog = fs.readFileSync(failEnv.paseoLogPath, 'utf8')
     expect(failLog).not.toContain('archive ')
   })
@@ -441,8 +504,14 @@ describe('queue-worker & run-worker-tick', () => {
     expect(fs.existsSync(paseoLogPath)).toBe(false)
   })
 
-  it('picks oldest eligible Todo issue not excluded or already in a PR and invokes paseo worktree run', () => {
-    const { hostConfigPath, paseoLogPath, env } = makeFixtureEnv({
+  it('picks oldest eligible Todo issue, syncs worker clone to latest origin/main, runs worktree, and force-archives workspace', () => {
+    const workspaceId = 'wks_23c2c6ef59bf7802'
+    const agentUuid = '1e8486de-72b5-4613-926b-bdb5e0824eca'
+    const { hostConfigPath, paseoLogPath, cloneDir, localOrigin, env } = makeFixtureEnv({
+      seedLocalOrigin: true,
+      paseoHost: '10.0.0.2:6767',
+      paseoRunStderr: `Created workspace ${workspaceId} - agent/issue-23`,
+      paseoRunOutput: `${agentUuid} completed`,
       openPrs: [
         {
           number: 99,
@@ -481,18 +550,34 @@ describe('queue-worker & run-worker-tick', () => {
       ],
     })
 
-    const result = spawnSync(
+    // First tick seeds clone_dir automatically from origin/main
+    const firstResult = spawnSync(
+      path.join(scriptsDir, 'run-worker-tick'),
+      ['--config', hostConfigPath, '--repo', 'demo'],
+      { env, encoding: 'utf8' },
+    )
+    expect(firstResult.status, firstResult.stderr).toBe(0)
+
+    // Push a new commit upstream, then run another tick and verify origin/main is refreshed
+    const latestSha = localOrigin?.pushCommit('latest.txt', 'fresh main\n', 'feat: upstream update')
+    const secondResult = spawnSync(
       path.join(scriptsDir, 'run-worker-tick'),
       ['--config', hostConfigPath, '--repo', 'demo'],
       { env, encoding: 'utf8' },
     )
 
-    expect(result.status, result.stderr).toBe(0)
+    expect(secondResult.status, secondResult.stderr).toBe(0)
+    const syncedOriginSha = execFileSync('git', ['-C', cloneDir, 'rev-parse', 'origin/main'], {
+      encoding: 'utf8',
+    }).trim()
+    expect(syncedOriginSha).toBe(latestSha)
+
     const paseoCall = fs.readFileSync(paseoLogPath, 'utf8')
     expect(paseoCall).toContain('--new-workspace worktree')
     expect(paseoCall).toContain('--new-branch agent/issue-23')
     expect(paseoCall).toContain('--provider mock/coder')
     expect(paseoCall).toContain('--env GH_TOKEN=ghs_stub_token')
+    expect(paseoCall).toContain(`workspace archive --host 10.0.0.2:6767 --force ${workspaceId}`)
   })
 
   it('resolves worker Paseo profile with slash-containing model ID and redacts dry-run token', () => {

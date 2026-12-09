@@ -119,23 +119,43 @@ resolve_paseo_role() {
   printf '%s\n' "$resolved"
 }
 
-# Execute `paseo run ...`, echo its output for journald, and archive the
-# finished agent session if `paseo run` succeeded and printed an agent UUID.
-# Failed runs are intentionally left unarchived for operator inspection.
+# Execute `paseo run ...`, echo combined output for journald, and archive the
+# finished Paseo workspace (which also archives its agent and cleans up any
+# managed worktree) if `paseo run` exited 0. Falls back to `paseo archive <id>`
+# when no workspace ID was printed. Failed runs are left unarchived for debugging.
+#
+# Usage: run_and_archive_paseo <paseo_host> <workspace|worktree> <paseo run ...>
 run_and_archive_paseo() {
   local paseo_host="$1"
-  shift
+  local archive_mode="$2"
+  shift 2
 
-  local run_output agent_id
-  run_output="$("$@")"
+  local run_output="" rc=0
+  run_output="$("$@" 2>&1)" || rc=$?
   [[ -n "$run_output" ]] && printf '%s\n' "$run_output"
+  if (( rc != 0 )); then
+    return "$rc"
+  fi
 
+  local workspace_id agent_id
+  workspace_id="$(
+    printf '%s\n' "$run_output" \
+      | grep -Eo 'wks_[0-9a-zA-Z_-]+' \
+      | tail -n 1 || true
+  )"
   agent_id="$(
     printf '%s\n' "$run_output" \
       | grep -Eo '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}' \
       | tail -n 1 || true
   )"
-  if [[ -n "$agent_id" ]]; then
+
+  if [[ -n "$workspace_id" ]]; then
+    local archive_ws_cmd=(paseo workspace archive)
+    [[ -n "$paseo_host" ]] && archive_ws_cmd+=(--host "$paseo_host")
+    [[ "$archive_mode" == "worktree" ]] && archive_ws_cmd+=(--force)
+    archive_ws_cmd+=("$workspace_id")
+    "${archive_ws_cmd[@]}"
+  elif [[ -n "$agent_id" ]]; then
     local archive_cmd=(paseo archive)
     [[ -n "$paseo_host" ]] && archive_cmd+=(--host "$paseo_host")
     archive_cmd+=("$agent_id")
