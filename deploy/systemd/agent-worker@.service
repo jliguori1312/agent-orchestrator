@@ -36,4 +36,6 @@ ProtectControlGroups=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 CapabilityBoundingSet=
-UMask=0027
+# Group-writable so git fetch objects/refs stay usable by the Paseo daemon user
+# in shared owner:agent-worker (2775) clones, with zero world access.
+UMask=0007

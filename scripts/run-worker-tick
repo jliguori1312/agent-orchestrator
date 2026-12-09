@@ -110,7 +110,9 @@ if (( dry_run == 1 )); then
   exit 0
 fi
 
+"${ORCHESTRATOR_ROOT}/scripts/sync-worker-clone" --config "$config_path" --repo "$repo_slug"
+
 cmd+=(--env "GH_TOKEN=${GH_TOKEN}" "$prompt")
 
 require_cmd paseo
-run_and_archive_paseo "$paseo_host" "${cmd[@]}"
+run_and_archive_paseo "$paseo_host" worktree "${cmd[@]}"

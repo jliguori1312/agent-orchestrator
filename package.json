@@ -4,7 +4,7 @@
   "description": "Repo-agnostic Paseo two-track agent orchestration toolkit (autonomous backlog runner + supervised epic SOP).",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "lint": "bash -n scripts/lib/common.sh scripts/gh-app-token scripts/check-protected-paths scripts/queue-triage scripts/queue-worker scripts/run-triage-tick scripts/run-worker-tick scripts/sync-triage-clone && eslint .",
+    "lint": "bash -n scripts/lib/common.sh scripts/gh-app-token scripts/check-protected-paths scripts/queue-triage scripts/queue-worker scripts/run-triage-tick scripts/run-worker-tick scripts/sync-triage-clone scripts/sync-worker-clone && eslint .",
     "test": "vitest run"
   },
   "keywords": [],
