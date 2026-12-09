@@ -119,6 +119,30 @@ resolve_paseo_role() {
   printf '%s\n' "$resolved"
 }
 
+# Execute `paseo run ...`, echo its output for journald, and archive the
+# finished agent session if `paseo run` succeeded and printed an agent UUID.
+# Failed runs are intentionally left unarchived for operator inspection.
+run_and_archive_paseo() {
+  local paseo_host="$1"
+  shift
+
+  local run_output agent_id
+  run_output="$("$@")"
+  [[ -n "$run_output" ]] && printf '%s\n' "$run_output"
+
+  agent_id="$(
+    printf '%s\n' "$run_output" \
+      | grep -Eo '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}' \
+      | tail -n 1 || true
+  )"
+  if [[ -n "$agent_id" ]]; then
+    local archive_cmd=(paseo archive)
+    [[ -n "$paseo_host" ]] && archive_cmd+=(--host "$paseo_host")
+    archive_cmd+=("$agent_id")
+    "${archive_cmd[@]}"
+  fi
+}
+
 repo_jq() {
   local config="$1"
   local slug="$2"

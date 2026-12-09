@@ -57,7 +57,9 @@ Process **only** the issue numbers provided in your launch prompt, in order:
 Skip silently (no comment, no error) if:
 - The issue is closed or authored by a bot.
 - Your previous comment already carries `<!-- agent-triage:v1 body:<sha256> -->`
-  matching the SHA-256 of the current issue body.
+  matching the SHA-256 of the exact current issue body (no trailing newline),
+  computed with:
+  `gh issue view <n> --repo <owner/repo> --json body | jq -j '.body // ""' | sha256sum | awk '{print $1}'`
 - Your previous comment no longer contains the `<!-- agent-triage:v1` marker (a
   human edited it — leave their edit untouched).
 
