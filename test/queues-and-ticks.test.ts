@@ -1,0 +1,311 @@
+import { spawnSync } from 'node:child_process'
+import crypto from 'node:crypto'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+
+const repoRoot = path.resolve(import.meta.dirname, '..')
+const scriptsDir = path.join(repoRoot, 'scripts')
+
+const tempDirs: string[] = []
+
+const sha256 = (value: string) =>
+  crypto.createHash('sha256').update(`${value}\n`).digest('hex')
+
+const makeFixtureEnv = (options: {
+  queueMode?: 'project' | 'label'
+  projectItems?: unknown[]
+  issues?: Record<number, { state: string; body: string; author: { login: string; is_bot?: boolean } }>
+  comments?: Record<number, Array<{ user: { login: string }; body: string }>>
+  eligibleIssues?: Array<{ number: number; createdAt: string; labels: Array<{ name: string }> }>
+  openPrs?: Array<{ number: number; author: { login: string }; headRefName: string; body: string }>
+  maxOpenPrs?: number
+}) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ao-queues-'))
+  tempDirs.push(dir)
+
+  const binDir = path.join(dir, 'bin')
+  fs.mkdirSync(binDir, { recursive: true })
+
+  const statePath = path.join(dir, 'gh-state.json')
+  const paseoLogPath = path.join(dir, 'paseo-calls.log')
+  fs.writeFileSync(
+    statePath,
+    JSON.stringify({
+      projectItems: options.projectItems ?? [],
+      issues: options.issues ?? {},
+      comments: options.comments ?? {},
+      eligibleIssues: options.eligibleIssues ?? [],
+      openPrs: options.openPrs ?? [],
+    }),
+  )
+
+  const fakeGh = `#!/usr/bin/env node
+import fs from 'node:fs'
+const state = JSON.parse(fs.readFileSync(${JSON.stringify(statePath)}, 'utf8'))
+const args = process.argv.slice(2)
+if (args[0] === 'project' && args[1] === 'item-list') {
+  console.log(JSON.stringify({ items: state.projectItems }))
+  process.exit(0)
+}
+if (args[0] === 'issue' && args[1] === 'view') {
+  const issueNum = Number(args[2])
+  console.log(JSON.stringify(state.issues[issueNum]))
+  process.exit(0)
+}
+if (args[0] === 'issue' && args[1] === 'list') {
+  console.log(JSON.stringify(state.eligibleIssues))
+  process.exit(0)
+}
+if (args[0] === 'pr' && args[1] === 'list') {
+  console.log(JSON.stringify(state.openPrs))
+  process.exit(0)
+}
+if (args[0] === 'api') {
+  const match = /issues\\/(\\d+)\\/comments/.exec(args[1] ?? '')
+  const issueNum = match ? Number(match[1]) : 0
+  const comments = state.comments[issueNum] ?? []
+  const jqIndex = args.indexOf('--jq')
+  if (jqIndex !== -1) {
+    const jqExpr = args[jqIndex + 1] ?? ''
+    const loginMatch = /login == "([^"]+)"/.exec(jqExpr)
+    const targetLogin = loginMatch ? loginMatch[1] : ''
+    const matched = comments.filter((entry) => entry.user.login === targetLogin)
+    const last = matched.at(-1)
+    console.log(last ? last.body : '')
+    process.exit(0)
+  }
+  console.log(JSON.stringify(comments))
+  process.exit(0)
+}
+console.error('unexpected gh args:', args.join(' '))
+process.exit(1)
+`
+  fs.writeFileSync(path.join(binDir, 'gh'), fakeGh, { mode: 0o755 })
+
+  const fakePaseo = `#!/usr/bin/env bash
+printf '%s\n' "$*" >> ${JSON.stringify(paseoLogPath)}
+`
+  fs.writeFileSync(path.join(binDir, 'paseo'), fakePaseo, { mode: 0o755 })
+
+  const hostConfigPath = path.join(dir, 'host.json')
+  fs.writeFileSync(
+    hostConfigPath,
+    JSON.stringify({
+      paseo: {
+        host: '',
+        roles: {
+          triage: { provider: 'mock/fast', thinking: 'medium', mode: '', wait_timeout: '5m' },
+          worker: { provider: 'mock/coder', thinking: 'high', mode: '', wait_timeout: '15m' },
+        },
+      },
+      repos: [
+        {
+          slug: 'demo',
+          repo: 'acme/demo',
+          base_branch: 'main',
+          clone_dir: path.join(dir, 'repos', 'demo'),
+          triage_dir: path.join(dir, 'triage', 'demo'),
+          queue: {
+            mode: options.queueMode ?? 'project',
+            project_owner: 'acme',
+            project_number: 1,
+            inbox_status: 'Inbox',
+            todo_status: 'Todo',
+            untriaged_label: 'untriaged',
+            ready_label: 'agent/eligible',
+            exclude_labels: ['kind/epic', 'needs-human'],
+            triage_batch_limit: 3,
+          },
+          apps: {
+            triage: {
+              bot_login: 'demo-triage[bot]',
+              app_id: '1',
+              installation_id: '2',
+              key_path: '/dev/null',
+            },
+            worker: {
+              bot_login: 'demo-worker[bot]',
+              app_id: '3',
+              installation_id: '4',
+              key_path: '/dev/null',
+            },
+          },
+          guardrails: {
+            protected_paths_file: 'scripts/agent/protected-paths.txt',
+            max_diff_lines: 300,
+            max_diff_files: 10,
+            max_open_prs: options.maxOpenPrs ?? 2,
+          },
+          verify: {
+            autonomous_command: 'pnpm test',
+          },
+        },
+      ],
+    }),
+  )
+
+  const env = {
+    ...process.env,
+    PATH: `${binDir}:${process.env.PATH ?? ''}`,
+    GH_TOKEN: 'ghs_stub_token',
+  }
+
+  return { hostConfigPath, paseoLogPath, env }
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()
+    if (dir) fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+describe('queue-triage & run-triage-tick', () => {
+  it('filters Inbox issues by state, bot author, body hash, and human-edited marker', () => {
+    const unchangedBody = 'already triaged body'
+    const updatedBody = 'body edited after triage'
+    const { hostConfigPath, env } = makeFixtureEnv({
+      projectItems: [
+        { status: 'Inbox', content: { type: 'Issue', repository: 'acme/demo', number: 10 } },
+        { status: 'Inbox', content: { type: 'Issue', repository: 'acme/demo', number: 11 } },
+        { status: 'Inbox', content: { type: 'Issue', repository: 'acme/demo', number: 12 } },
+        { status: 'Inbox', content: { type: 'Issue', repository: 'acme/demo', number: 13 } },
+        { status: 'Inbox', content: { type: 'Issue', repository: 'acme/demo', number: 14 } },
+        { status: 'Todo', content: { type: 'Issue', repository: 'acme/demo', number: 15 } },
+      ],
+      issues: {
+        10: { state: 'OPEN', body: unchangedBody, author: { login: 'alice' } },
+        11: { state: 'OPEN', body: updatedBody, author: { login: 'alice' } },
+        12: { state: 'OPEN', body: 'bot issue', author: { login: 'renovate[bot]', is_bot: true } },
+        13: { state: 'OPEN', body: 'human took over', author: { login: 'alice' } },
+        14: { state: 'OPEN', body: 'brand new issue', author: { login: 'bob' } },
+      },
+      comments: {
+        10: [
+          {
+            user: { login: 'demo-triage[bot]' },
+            body: `<!-- agent-triage:v1 body:${sha256(unchangedBody)} -->\nProposal`,
+          },
+        ],
+        11: [
+          {
+            user: { login: 'demo-triage[bot]' },
+            body: `<!-- agent-triage:v1 body:${sha256('old body')} -->\nOld proposal`,
+          },
+        ],
+        13: [
+          {
+            user: { login: 'demo-triage[bot]' },
+            body: 'Human edited and removed marker',
+          },
+        ],
+      },
+    })
+
+    const result = spawnSync(
+      path.join(scriptsDir, 'queue-triage'),
+      ['--config', hostConfigPath, '--repo', 'demo'],
+      { env, encoding: 'utf8' },
+    )
+
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.stdout.trim().split('\n')).toEqual(['11', '14'])
+  })
+
+  it('skips paseo completely when triage queue is empty', () => {
+    const { hostConfigPath, paseoLogPath, env } = makeFixtureEnv({ projectItems: [] })
+
+    const result = spawnSync(
+      path.join(scriptsDir, 'run-triage-tick'),
+      ['--config', hostConfigPath, '--repo', 'demo'],
+      { env, encoding: 'utf8' },
+    )
+
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.stdout).toContain('queue empty')
+    expect(fs.existsSync(paseoLogPath)).toBe(false)
+  })
+})
+
+describe('queue-worker & run-worker-tick', () => {
+  it('enforces WIP cap on open bot PRs', () => {
+    const { hostConfigPath, paseoLogPath, env } = makeFixtureEnv({
+      maxOpenPrs: 2,
+      openPrs: [
+        { number: 100, author: { login: 'demo-worker[bot]' }, headRefName: 'agent/issue-1', body: '' },
+        { number: 101, author: { login: 'demo-worker[bot]' }, headRefName: 'agent/issue-2', body: '' },
+      ],
+      projectItems: [
+        { status: 'Todo', content: { type: 'Issue', repository: 'acme/demo', number: 20 } },
+      ],
+      eligibleIssues: [
+        { number: 20, createdAt: '2026-12-01T00:00:00Z', labels: [{ name: 'agent/eligible' }] },
+      ],
+    })
+
+    const result = spawnSync(
+      path.join(scriptsDir, 'run-worker-tick'),
+      ['--config', hostConfigPath, '--repo', 'demo'],
+      { env, encoding: 'utf8' },
+    )
+
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.stderr).toContain('WIP cap reached')
+    expect(fs.existsSync(paseoLogPath)).toBe(false)
+  })
+
+  it('picks oldest eligible Todo issue not excluded or already in a PR and invokes paseo worktree run', () => {
+    const { hostConfigPath, paseoLogPath, env } = makeFixtureEnv({
+      openPrs: [
+        {
+          number: 99,
+          author: { login: 'demo-worker[bot]' },
+          headRefName: 'agent/issue-21',
+          body: 'Closes #21',
+        },
+      ],
+      projectItems: [
+        { status: 'Todo', content: { type: 'Issue', repository: 'acme/demo', number: 20 } },
+        { status: 'Todo', content: { type: 'Issue', repository: 'acme/demo', number: 21 } },
+        { status: 'Backlog', content: { type: 'Issue', repository: 'acme/demo', number: 22 } },
+        { status: 'Todo', content: { type: 'Issue', repository: 'acme/demo', number: 23 } },
+      ],
+      eligibleIssues: [
+        {
+          number: 20,
+          createdAt: '2026-12-01T00:00:00Z',
+          labels: [{ name: 'agent/eligible' }, { name: 'kind/epic' }],
+        },
+        {
+          number: 21,
+          createdAt: '2026-12-02T00:00:00Z',
+          labels: [{ name: 'agent/eligible' }],
+        },
+        {
+          number: 22,
+          createdAt: '2026-12-03T00:00:00Z',
+          labels: [{ name: 'agent/eligible' }],
+        },
+        {
+          number: 23,
+          createdAt: '2026-12-04T00:00:00Z',
+          labels: [{ name: 'agent/eligible' }],
+        },
+      ],
+    })
+
+    const result = spawnSync(
+      path.join(scriptsDir, 'run-worker-tick'),
+      ['--config', hostConfigPath, '--repo', 'demo'],
+      { env, encoding: 'utf8' },
+    )
+
+    expect(result.status, result.stderr).toBe(0)
+    const paseoCall = fs.readFileSync(paseoLogPath, 'utf8')
+    expect(paseoCall).toContain('--new-workspace worktree')
+    expect(paseoCall).toContain('--new-branch agent/issue-23')
+    expect(paseoCall).toContain('--provider mock/coder')
+  })
+})

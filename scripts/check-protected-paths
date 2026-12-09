@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Check a git diff against a target repo's protected-paths glob list.
+#
+# Usage:
+#   check-protected-paths [--repo-dir <dir>] [--base <ref>] [--head <ref>]
+#                         [--protected-file <path>] [--include-worktree]
+#
+# Exits 0 if no changed files match protected patterns, 1 if any violation occurs.
+
+set -euo pipefail
+
+# shellcheck source=lib/common.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
+
+require_cmd git node
+
+repo_dir="."
+base_ref="origin/main"
+head_ref="HEAD"
+protected_file="scripts/agent/protected-paths.txt"
+include_worktree=0
+
+while (($# > 0)); do
+  case "$1" in
+    --repo-dir) repo_dir="$2"; shift 2 ;;
+    --base) base_ref="$2"; shift 2 ;;
+    --head) head_ref="$2"; shift 2 ;;
+    --protected-file) protected_file="$2"; shift 2 ;;
+    --include-worktree) include_worktree=1; shift ;;
+    -h|--help)
+      sed -n '2,9p' "$0"
+      exit 0
+      ;;
+    *) die "unknown argument: $1" ;;
+  esac
+done
+
+repo_dir="$(cd "$repo_dir" && pwd)"
+
+if [[ "$protected_file" != /* ]]; then
+  protected_file="${repo_dir}/${protected_file}"
+fi
+
+[[ -f "$protected_file" ]] || die "protected paths file not found: $protected_file"
+
+changed_files="$(git -C "$repo_dir" diff --name-only "${base_ref}...${head_ref}")"
+
+if (( include_worktree == 1 )); then
+  worktree_changed="$(git -C "$repo_dir" diff --name-only)"
+  staged_changed="$(git -C "$repo_dir" diff --cached --name-only)"
+  untracked_changed="$(git -C "$repo_dir" ls-files --others --exclude-standard)"
+  changed_files="$(printf '%s\n%s\n%s\n%s\n' "$changed_files" "$worktree_changed" "$staged_changed" "$untracked_changed" | awk 'NF && !seen[$0]++')"
+fi
+
+node - "$protected_file" "$changed_files" <<'NODE'
+import fs from 'node:fs'
+import path from 'node:path'
+
+const [, , protectedFile, rawChanged] = process.argv
+const patterns = fs
+  .readFileSync(protectedFile, 'utf8')
+  .split(/\r?\n/)
+  .map((line) => line.trim())
+  .filter((line) => line.length > 0 && !line.startsWith('#'))
+
+const files = rawChanged
+  .split(/\r?\n/)
+  .map((file) => file.trim())
+  .filter(Boolean)
+
+const violations = files.filter((file) =>
+  patterns.some((pattern) => path.posix.matchesGlob(file, pattern)),
+)
+
+if (violations.length > 0) {
+  console.error('Protected path violation(s) detected:')
+  for (const file of violations) {
+    console.error(`  - ${file}`)
+  }
+  process.exit(1)
+}
+
+console.log(`Checked ${files.length} changed file(s): no protected paths touched.`)
+NODE

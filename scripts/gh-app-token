@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# Mint and cache a GitHub App installation access token (1-hour lifetime).
+#
+# Usage:
+#   gh-app-token --config config/host.json --repo <slug> --role <triage|worker> [--cache <file>] [--force]
+#   gh-app-token --app-id <id> --installation-id <id> --key-path <pem> [--cache <file>] [--api-base <url>] [--force]
+#
+# Prints ONLY the installation token to stdout. Diagnostics go to stderr.
+
+set -euo pipefail
+
+# shellcheck source=lib/common.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
+
+require_cmd openssl curl jq
+
+config_path=""
+repo_slug=""
+role=""
+app_id=""
+installation_id=""
+key_path=""
+cache_path=""
+api_base="${GITHUB_API_URL:-https://api.github.com}"
+force_refresh=0
+
+while (($# > 0)); do
+  case "$1" in
+    --config) config_path="$2"; shift 2 ;;
+    --repo) repo_slug="$2"; shift 2 ;;
+    --role) role="$2"; shift 2 ;;
+    --app-id) app_id="$2"; shift 2 ;;
+    --installation-id) installation_id="$2"; shift 2 ;;
+    --key-path) key_path="$2"; shift 2 ;;
+    --cache) cache_path="$2"; shift 2 ;;
+    --api-base) api_base="$2"; shift 2 ;;
+    --force) force_refresh=1; shift ;;
+    -h|--help)
+      sed -n '2,10p' "$0"
+      exit 0
+      ;;
+    *) die "unknown argument: $1" ;;
+  esac
+done
+
+if [[ -n "$repo_slug" || -n "$role" ]]; then
+  [[ -n "$repo_slug" && -n "$role" ]] || die "--repo and --role must be provided together"
+  [[ "$role" == "triage" || "$role" == "worker" ]] || die "--role must be triage or worker"
+  config_path="$(resolve_host_config "$config_path")"
+  app_id="$(repo_jq "$config_path" "$repo_slug" ".apps.${role}.app_id")"
+  installation_id="$(repo_jq "$config_path" "$repo_slug" ".apps.${role}.installation_id")"
+  key_path="$(resolve_app_key_path "$config_path" "$repo_slug" "$role")"
+fi
+
+[[ -n "$app_id" ]] || die "missing --app-id (or --config + --repo + --role)"
+[[ -n "$installation_id" ]] || die "missing --installation-id"
+[[ -n "$key_path" ]] || die "missing --key-path"
+[[ -r "$key_path" ]] || die "private key not readable: $key_path"
+
+if [[ -z "$cache_path" ]]; then
+  cache_dir="${XDG_RUNTIME_DIR:-/tmp}/agent-orchestrator-tokens"
+  mkdir -p "$cache_dir"
+  chmod 0700 "$cache_dir" 2>/dev/null || true
+  cache_path="${cache_dir}/${app_id}-${installation_id}.token"
+fi
+
+now_epoch="$(date -u +%s)"
+
+if (( force_refresh == 0 )) && [[ -r "$cache_path" ]]; then
+  cached_exp="$(cut -f1 "$cache_path" 2>/dev/null || true)"
+  cached_token="$(cut -f2- "$cache_path" 2>/dev/null || true)"
+  if [[ "$cached_exp" =~ ^[0-9]+$ && -n "$cached_token" ]] && (( cached_exp - now_epoch > 120 )); then
+    printf '%s\n' "$cached_token"
+    exit 0
+  fi
+fi
+
+b64url() {
+  openssl base64 -A | tr '+/' '-_' | tr -d '='
+}
+
+iat=$((now_epoch - 60))
+exp=$((now_epoch + 540))
+
+header_b64="$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)"
+payload_b64="$(jq -nc --arg iss "$app_id" --argjson iat "$iat" --argjson exp "$exp" '{iat: $iat, exp: $exp, iss: $iss}' | b64url)"
+unsigned_jwt="${header_b64}.${payload_b64}"
+signature_b64="$(printf '%s' "$unsigned_jwt" | openssl dgst -sha256 -sign "$key_path" -binary | b64url)"
+jwt="${unsigned_jwt}.${signature_b64}"
+
+endpoint="${api_base%/}/app/installations/${installation_id}/access_tokens"
+http_body_file="$(mktemp)"
+trap 'rm -f "$http_body_file"' EXIT
+
+http_code="$(curl -sS -o "$http_body_file" -w '%{http_code}' \
+  -X POST \
+  -H "Accept: application/vnd.github+json" \
+  -H "Authorization: Bearer ${jwt}" \
+  -H "X-GitHub-Api-Version: 2022-11-28" \
+  "$endpoint")"
+
+if [[ "$http_code" != "201" ]]; then
+  api_msg="$(jq -r '.message // empty' "$http_body_file" 2>/dev/null || true)"
+  die "failed to mint installation token (HTTP ${http_code}${api_msg:+: ${api_msg}})"
+fi
+
+token="$(jq -er '.token' "$http_body_file")" || die "response missing token field"
+expires_at="$(jq -er '.expires_at' "$http_body_file")" || die "response missing expires_at field"
+expires_epoch="$(iso_to_epoch "$expires_at")"
+
+mkdir -p "$(dirname "$cache_path")"
+tmp_cache="$(mktemp "$(dirname "$cache_path")/.token.XXXXXX")"
+chmod 0600 "$tmp_cache"
+printf '%s\t%s\n' "$expires_epoch" "$token" > "$tmp_cache"
+mv -f "$tmp_cache" "$cache_path"
+
+printf '%s\n' "$token"

@@ -1,0 +1,66 @@
+{
+  "$comment": "Copy to config/host.json (gitignored) on the host. Zero secrets here — private keys live in /etc/agent-orchestrator/ (mode 0600) or systemd LoadCredential=.",
+  "paseo": {
+    "host": "",
+    "roles": {
+      "triage": {
+        "provider": "<provider>/<fast-model>",
+        "thinking": "medium",
+        "mode": "",
+        "wait_timeout": "10m"
+      },
+      "worker": {
+        "provider": "<provider>/<coding-model>",
+        "thinking": "high",
+        "mode": "",
+        "wait_timeout": "25m"
+      }
+    }
+  },
+  "repos": [
+    {
+      "slug": "example-repo",
+      "repo": "owner/example-repo",
+      "base_branch": "main",
+      "clone_dir": "/var/lib/agent-orchestrator/repos/example-repo",
+      "triage_dir": "/var/lib/agent-orchestrator/triage/example-repo",
+      "queue": {
+        "mode": "project",
+        "project_owner": "owner",
+        "project_number": 1,
+        "inbox_status": "Inbox",
+        "todo_status": "Todo",
+        "untriaged_label": "untriaged",
+        "ready_label": "agent/eligible",
+        "exclude_labels": ["kind/epic", "needs-human"],
+        "triage_batch_limit": 3
+      },
+      "apps": {
+        "triage": {
+          "bot_login": "agent-triage[bot]",
+          "app_id": "100001",
+          "installation_id": "200001",
+          "key_path": "/etc/agent-orchestrator/triage-app.pem",
+          "credential_name": "triage-app-key"
+        },
+        "worker": {
+          "bot_login": "agent-worker[bot]",
+          "app_id": "100002",
+          "installation_id": "200002",
+          "key_path": "/etc/agent-orchestrator/worker-app.pem",
+          "credential_name": "worker-app-key"
+        }
+      },
+      "guardrails": {
+        "protected_paths_file": "scripts/agent/protected-paths.txt",
+        "max_diff_lines": 300,
+        "max_diff_files": 10,
+        "max_open_prs": 2
+      },
+      "verify": {
+        "autonomous_command": "pnpm typecheck && pnpm test",
+        "supervised_command": "./scripts/agent/verify.sh"
+      }
+    }
+  ]
+}

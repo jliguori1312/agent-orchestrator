@@ -1,123 +1,78 @@
 # agent-orchestrator
 
-A thin, self-owned orchestrator that turns a labelled GitHub Issue into a
-reviewed, **human-merged** PR — driving [Pi](https://github.com/pi-coding-agent/pi)
-sessions inside an isolated on-prem host.
+A repo-agnostic, **Paseo-native** toolkit for running coding agents across two
+distinct tracks — **human-merged always, zero hardcoded repo names or models**.
 
-It is **glue, not an agent and not a build system**: a GitHub label state
-machine, a git-worktree lifecycle, a Pi session supervisor, and a set of
-governance gates. It opens a draft PR and stops; a human merges. It never calls
-`gh pr merge`.
+See [ADR-0007](docs/adr/0007-adopt-paseo-two-track-toolkit.md) for the transition
+from the earlier custom TypeScript daemon to Paseo + thin shell glue.
 
-## How it works
+## Two Tracks
 
+| Dimension | Track 1: Autonomous Backlog Runner | Track 2: Supervised Epic Orchestrator |
+|---|---|---|
+| **Work** | Inbox triage proposals + bounded `Todo` & `agent/eligible` Draft PRs (Tiers 0–3) | Human-planned multi-slice epics & cross-cutting features |
+| **Trigger** | Systemd timers on an isolated LXC (zero-token bash pre-check → `paseo run`) | Human kickoff (`begin` + Batch Pre-Flight) |
+| **GitHub Identity** | Two narrow GitHub Apps (`triage` read-only code + `worker` branch/PR write) | Supervised worktree session |
+| **Protected Paths** | **Hard prohibition** (checked pre-push & optionally in CI) | **Sensitive, not forbidden** (dual review A → B + hardening dossier) |
+| **Docs** | [`tracks/autonomous/`](tracks/autonomous/) | [`tracks/supervised/`](tracks/supervised/) |
+
+## Repository Layout
+
+```text
+config/host.example.json             # Copy to gitignored config/host.json on the LXC
+scripts/
+  gh-app-token                       # Mints & caches 1h GitHub App installation tokens
+  queue-triage                       # $0 pre-check for untriaged Inbox issues (skips fresh body hashes)
+  queue-worker                       # $0 pre-check enforcing open-PR WIP cap + Todo/agent/eligible filter
+  check-protected-paths              # Mechanical glob check against target repo's protected-paths.txt
+  run-triage-tick                    # systemd entrypoint: queue-triage → paseo run
+  run-worker-tick                    # systemd entrypoint: queue-worker → paseo run (worktree)
+  sync-triage-clone                  # Refreshes read-only reference clone as a separate owner user
+tracks/
+  autonomous/triage-AGENTS.md        # Triage context file (rooted outside target clone)
+  autonomous/worker-sop.md           # Unattended worker SOP (Lightweight mode, hard caps, abort-to-needs-human)
+  supervised/epic-orchestration-sop.md
+  supervised/epic-orchestration-prompts.md
+templates/
+  target-repo-agent.yml              # Copy into any target repo as .github/agent.yml
+  ci-bot-protected-paths.yml         # Copy into any target repo to enforce protected paths on bot PRs in CI
+deploy/systemd/                      # Templated systemd units (@<repo-slug>) + LXC runbook
+docs/                                # Governance framework + ADR log (0001–0007)
+test/                                # Vitest end-to-end tests for scripts/
 ```
-GitHub Issue (label: agent-ready, collaborator only)
-        │
-        ▼
-[1] Triage session  ── pi --tools read,grep,find,ls
-        │                posts plan + risk comment
-        │                label: needs-human-plan-approval
-        │  human: /approve-plan
-        ▼
-[2] Implement session ── isolated git worktree, scoped tools
-        │                enforces protected paths + diff budget
-        │                runs scripts/agent/verify.sh
-        │                opens DRAFT PR with a change dossier (G7)
-        ▼
-[3] CI gate → [4] adversarial review (different model) → [5] human merge
-```
 
-- **State store:** GitHub Issues + labels + a run-marker comment. No database.
-- **Scheduler:** a hardened `systemd` system unit + timer (~5 min tick, single
-  slot) on an unprivileged LXC.
-- **Identity:** a dedicated GitHub App (never a PAT or user token), so agent
-  commits/PRs carry bot attribution and cannot inherit a ruleset bypass.
-- **Verification:** each target repo's `scripts/agent/verify.sh` is the single
-  source of truth for "green".
+## Quick Start (Onboarding Any Target Repo)
 
-## Governance model
+1. **In the target repo:**
+   - Copy `templates/target-repo-agent.yml` → `.github/agent.yml` and fill in
+     board enums, verify commands, and diff caps.
+   - Maintain `scripts/agent/protected-paths.txt`.
+   - *(Optional)* Copy `templates/ci-bot-protected-paths.yml` →
+     `.github/workflows/agent-protected-paths.yml` and set repository variable
+     `AGENT_WORKER_BOT_LOGIN` to your worker app's `<slug>[bot]`.
+   - Ensure branch protection requires human review and Production environments
+     have required human reviewers.
+2. **Create two narrow GitHub Apps** (installed on selected repos only, never in
+   a ruleset bypass list):
+   - **Triage app:** `Issues: write`, `Contents: read`, `Metadata: read`,
+     `Organization Projects: read`.
+   - **Worker app:** `Contents: write`, `Pull requests: write`, `Issues: write`,
+     `Metadata: read`, `Organization Projects: read` (never `Workflows`,
+     `Actions: write`, or `Administration`).
+3. **On the isolated LXC:**
+   - Copy `config/host.example.json` → `config/host.json` (gitignored) and store
+     app private keys in `/etc/agent-orchestrator/*.pem` (`root:root`, `0600`).
+   - Follow [deploy/systemd/README.md](deploy/systemd/README.md) to install and
+     dry-run `agent-repo-sync@<slug>`, `agent-triage@<slug>`, and
+     `agent-worker@<slug>`.
+4. **Register the LXC in Paseo** so both tracks share one UI:
+   ```bash
+   paseo --host localhost:6768 host add <lxc-vpn-ip>:6768 --label autonomous
+   ```
 
-The orchestrator enforces a repo-agnostic pipeline framework — autonomy tiers
-0–9, review gates G1–G7, scope limits S1–S5, security, ownership, process, and
-kill criteria. See [docs/agent-assisted-development-pipeline.md](docs/agent-assisted-development-pipeline.md).
-
-Each **target repository** instantiates that framework with its own policy,
-stored in its own tree: `.github/agent.yml`, `scripts/agent/protected-paths.txt`,
-and `scripts/agent/verify.sh`. The first target repo is
-[pottery-studio-system](https://github.com/jliguori1312/pottery-studio-system)
-(policy in [issue #518](https://github.com/jliguori1312/pottery-studio-system/issues/518)).
-
-## Status
-
-Milestones are mapped in [the build plan](docs/agent-orchestrator-plan.md) and
-tracked in [issue #1](https://github.com/jliguori1312/agent-orchestrator/issues/1):
-
-- **M0 — Substrate + host:** provision the LXC; create + install the GitHub App.
-  *(done)*
-- **M1 — Read-only triage + plan gate:** config loader, GitHub adapter, run
-  registry, journal, triage/plan prompts, tier classifier, notifier, and the
-  tick entrypoint. *(code complete across
-  [#12](https://github.com/jliguori1312/agent-orchestrator/pull/12),
-  [#13](https://github.com/jliguori1312/agent-orchestrator/pull/13),
-  [#15](https://github.com/jliguori1312/agent-orchestrator/pull/15),
-  [#16](https://github.com/jliguori1312/agent-orchestrator/pull/16),
-  [#17](https://github.com/jliguori1312/agent-orchestrator/pull/17),
-  [#19](https://github.com/jliguori1312/agent-orchestrator/pull/19), and
-  [#20](https://github.com/jliguori1312/agent-orchestrator/pull/20); the M1 exit
-  — ≥5 issues triaged and human-approved/rejected in the target repo — is a
-  runtime milestone)*
-- **M2 — Plan-gated PRs (Tiers 0–3):** worktree manager, implement session,
-  guardrails, verifier, dossier, draft PR, human merge.
-- **M3 — Adversarial review + metrics.**
-
-## Prerequisites
-
-- Node.js 24 (`.nvmrc`) + pnpm
-- `gh` CLI (≥ 2.94)
-- `pi` CLI, plus a key-based model provider (OpenRouter, OpenCode, Anthropic, or local Ollama)
-- A Linux host with `systemd` (recommended: an unprivileged LXC)
-
-## Quick start
+## Local Verification
 
 ```bash
-pnpm install
-cp orchestrator.example.jsonc orchestrator.jsonc
-# edit orchestrator.jsonc; secrets are systemd credentials on the host
-
-pnpm typecheck && pnpm lint && pnpm test   # the gates every PR must keep green
+pnpm install --frozen-lockfile
+pnpm typecheck && pnpm lint && pnpm test
 ```
-
-The real `orchestrator.jsonc` is gitignored; secrets (the GitHub App private
-key, model key, read-only Cloudflare token) live only on the host as systemd
-`LoadCredential=` files — never in this repo. `.env.example` is a dev-only
-convenience.
-
-## Configuration
-
-- Host config: [orchestrator.example.jsonc](orchestrator.example.jsonc) →
-  `orchestrator.jsonc`.
-- Secrets: systemd `LoadCredential=` on the host — see
-  [config reference](docs/config-reference.md).
-- Dev-only env: [.env.example](.env.example).
-- Full reference: [docs/config-reference.md](docs/config-reference.md).
-
-## Security model
-
-- Dedicated GitHub App with least-privilege installation tokens; **no ruleset
-  bypass grant** (ADR-0003).
-- Isolation via an unprivileged LXC + git worktrees + env scrubbing +
-  public-internet-only egress (private/link-local/host blocked) (ADR-0002 D1).
-- No production/deploy secrets in the orchestrator environment.
-
-## Documentation
-
-- [Build tracker (issue #1)](https://github.com/jliguori1312/agent-orchestrator/issues/1)
-- [Build plan](docs/agent-orchestrator-plan.md)
-- [Pipeline framework](docs/agent-assisted-development-pipeline.md)
-- [Config reference](docs/config-reference.md)
-- [ADR log](docs/adr/)
-
-## License
-
-[MIT](LICENSE)

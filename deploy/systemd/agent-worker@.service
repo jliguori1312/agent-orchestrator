@@ -1,0 +1,38 @@
+# Template unit: instantiate per target repo slug from config/host.json, e.g.
+#   sudo systemctl enable --now agent-worker@my-repo.timer
+#
+# Never grant cloud/deploy/production credentials to this unit. Autonomous
+# workers run local typecheck/test only; CI runs any credentialed checks.
+
+[Unit]
+Description=Autonomous agent worker tick (%i)
+Documentation=https://github.com/jliguori1312/agent-orchestrator
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=agent-worker
+Group=agent-worker
+WorkingDirectory=/opt/agent-orchestrator
+LoadCredential=worker-app-key:/etc/agent-orchestrator/worker-app.pem
+Environment=AGENT_ORCHESTRATOR_CONFIG=/opt/agent-orchestrator/config/host.json
+ExecStart=/opt/agent-orchestrator/scripts/run-worker-tick --repo %i
+TimeoutStartSec=30min
+
+Nice=10
+IOSchedulingClass=idle
+MemoryMax=6G
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/agent-orchestrator/repos/%i /run/agent-orchestrator
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+UMask=0027

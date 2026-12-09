@@ -1,0 +1,73 @@
+# Copy into a target repo as .github/workflows/agent-protected-paths.yml
+# Enforces scripts/agent/protected-paths.txt server-side for autonomous bot PRs
+# without blocking human-led supervised epic PRs.
+#
+# Set repository variable AGENT_WORKER_BOT_LOGIN (e.g. "my-agent-worker[bot]")
+# so this workflow stays repo- and app-name agnostic.
+
+name: Agent protected paths
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  protected-paths:
+    if: >-
+      vars.AGENT_WORKER_BOT_LOGIN != '' &&
+      github.event.pull_request.user.login == vars.AGENT_WORKER_BOT_LOGIN
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Check diff against scripts/agent/protected-paths.txt
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          node -e '
+            const fs = require("node:fs")
+            const path = require("node:path")
+            const { execFileSync } = require("node:child_process")
+
+            const protectedFile = "scripts/agent/protected-paths.txt"
+            if (!fs.existsSync(protectedFile)) {
+              console.error(`Missing ${protectedFile}`)
+              process.exit(1)
+            }
+
+            const patterns = fs.readFileSync(protectedFile, "utf8")
+              .split(/\r?\n/)
+              .map((line) => line.trim())
+              .filter((line) => line.length > 0 && !line.startsWith("#"))
+
+            const changed = execFileSync(
+              "git",
+              ["diff", "--name-only", `${process.env.BASE_SHA}...${process.env.HEAD_SHA}`],
+              { encoding: "utf8" },
+            )
+              .split(/\r?\n/)
+              .map((file) => file.trim())
+              .filter(Boolean)
+
+            const violations = changed.filter((file) =>
+              patterns.some((pattern) => path.posix.matchesGlob(file, pattern)),
+            )
+
+            if (violations.length > 0) {
+              console.error("Autonomous bot PR touched protected paths:")
+              for (const file of violations) console.error(`  - ${file}`)
+              process.exit(1)
+            }
+
+            console.log(`Checked ${changed.length} changed file(s): no protected paths touched.`)
+          '

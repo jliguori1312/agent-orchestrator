@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# Track 1 systemd tick entrypoint for autonomous worker PRs.
+# Runs the zero-LLM-cost WIP-cap & queue check first; only creates a worktree
+# and invokes `paseo run` when an eligible issue is ready.
+#
+# Usage:
+#   run-worker-tick --config config/host.json --repo <slug> [--dry-run]
+
+set -euo pipefail
+
+# shellcheck source=lib/common.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
+
+require_cmd jq
+
+config_path=""
+repo_slug=""
+dry_run=0
+
+while (($# > 0)); do
+  case "$1" in
+    --config) config_path="$2"; shift 2 ;;
+    --repo) repo_slug="$2"; shift 2 ;;
+    --dry-run) dry_run=1; shift ;;
+    -h|--help)
+      sed -n '2,9p' "$0"
+      exit 0
+      ;;
+    *) die "unknown argument: $1" ;;
+  esac
+done
+
+[[ -n "$repo_slug" ]] || die "missing --repo <slug>"
+config_path="$(resolve_host_config "$config_path")"
+
+issue_num="$("${ORCHESTRATOR_ROOT}/scripts/queue-worker" --config "$config_path" --repo "$repo_slug")"
+if [[ -z "$issue_num" ]]; then
+  echo "worker-tick[${repo_slug}]: nothing eligible or WIP cap reached"
+  exit 0
+fi
+
+repo_full="$(repo_jq "$config_path" "$repo_slug" '.repo')"
+base_branch="$(repo_jq_optional "$config_path" "$repo_slug" '.base_branch' 'main')"
+clone_dir="$(repo_jq "$config_path" "$repo_slug" '.clone_dir')"
+protected_file="$(repo_jq_optional "$config_path" "$repo_slug" '.guardrails.protected_paths_file' 'scripts/agent/protected-paths.txt')"
+max_lines="$(repo_jq_optional "$config_path" "$repo_slug" '.guardrails.max_diff_lines' '300')"
+max_files="$(repo_jq_optional "$config_path" "$repo_slug" '.guardrails.max_diff_files' '10')"
+verify_cmd="$(repo_jq_optional "$config_path" "$repo_slug" '.verify.autonomous_command' 'pnpm typecheck && pnpm test')"
+paseo_host="$(host_jq "$config_path" '.paseo.host // ""')"
+provider="$(host_jq "$config_path" '.paseo.roles.worker.provider')"
+thinking="$(host_jq "$config_path" '.paseo.roles.worker.thinking // ""')"
+mode="$(host_jq "$config_path" '.paseo.roles.worker.mode // ""')"
+wait_timeout="$(host_jq "$config_path" '.paseo.roles.worker.wait_timeout // "25m"')"
+branch_name="agent/issue-${issue_num}"
+
+prompt="$(cat <<EOF
+You are running as a Track 1 **Autonomous Backlog Worker**.
+Read and strictly obey:
+  1. ${ORCHESTRATOR_ROOT}/tracks/autonomous/worker-sop.md
+  2. AGENTS.md and .github/agent.yml (if present) in this worktree.
+
+Run parameters:
+- Repository: ${repo_full} (slug: ${repo_slug})
+- Issue: #${issue_num}
+- Branch: ${branch_name} (base: origin/${base_branch})
+- Protected paths file: ${protected_file} (HARD PROHIBITION — abort to needs-human if needed)
+- Diff cap: <= ${max_lines} non-generated lines, <= ${max_files} files
+- Verify command: ${verify_cmd}
+- Protected paths check command:
+    ${ORCHESTRATOR_ROOT}/scripts/check-protected-paths --repo-dir . --base origin/${base_branch} --protected-file ${protected_file} --include-worktree
+- Mint GitHub App token:
+    export GH_TOKEN=\$(${ORCHESTRATOR_ROOT}/scripts/gh-app-token --config ${config_path} --repo ${repo_slug} --role worker)
+
+Carry #${issue_num} from inspection to a verified, self-reviewed DRAFT PR (or abort cleanly with a needs-human comment if it violates any guardrail), then stop. Never merge or approve a PR.
+EOF
+)"
+
+cmd=(paseo run)
+[[ -n "$paseo_host" ]] && cmd+=(--host "$paseo_host")
+cmd+=(--provider "$provider")
+[[ -n "$thinking" ]] && cmd+=(--thinking "$thinking")
+[[ -n "$mode" ]] && cmd+=(--mode "$mode")
+[[ -n "$wait_timeout" ]] && cmd+=(--wait-timeout "$wait_timeout")
+cmd+=(
+  --cwd "$clone_dir"
+  --new-workspace worktree
+  --worktree-mode branch-off
+  --new-branch "$branch_name"
+  --base "origin/${base_branch}"
+  --title "Worker ${repo_slug}: #${issue_num}"
+  --label "track=autonomous-worker"
+  --label "repo=${repo_slug}"
+  --label "issue=${issue_num}"
+  "$prompt"
+)
+
+if (( dry_run == 1 )); then
+  echo "worker-tick[${repo_slug}]: dry-run issue=#${issue_num} branch=${branch_name}"
+  printf 'cmd:'
+  printf ' %q' "${cmd[@]}"
+  printf '\n'
+  exit 0
+fi
+
+require_cmd paseo
+"${cmd[@]}"
