@@ -61,7 +61,8 @@
         "protected_paths_file": "scripts/agent/protected-paths.txt",
         "max_diff_lines": 300,
         "max_diff_files": 10,
-        "max_open_prs": 2
+        "max_open_prs": 2,
+        "agent_stale_after_minutes": 20
       },
       "verify": {
         "autonomous_command": "pnpm typecheck && pnpm test",

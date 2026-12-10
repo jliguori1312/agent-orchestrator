@@ -55,6 +55,9 @@ const makeFixtureEnv = (options: {
   paseoRunOutput?: string
   paseoRunStderr?: string
   paseoRunExitCode?: number
+  paseoAgents?: unknown[]
+  paseoLsExitCode?: number
+  agentStaleAfterMinutes?: number
   seedLocalOrigin?: boolean
 }) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ao-queues-'))
@@ -136,6 +139,12 @@ process.exit(1)
 
   const fakePaseo = `#!/usr/bin/env bash
 printf '%s\n' "$*" >> ${JSON.stringify(paseoLogPath)}
+for arg in "$@"; do
+  if [[ "$arg" == "ls" ]]; then
+    ${options.paseoLsExitCode ? `printf '%s\n' 'paseo ls failed' >&2; exit ${String(options.paseoLsExitCode)}` : `printf '%s\n' ${JSON.stringify(JSON.stringify(options.paseoAgents ?? []))}`}
+    exit 0
+  fi
+done
 if [[ "\${1:-}" == "run" ]]; then
   ${options.paseoRunStderr ? `printf '%s\\n' ${JSON.stringify(options.paseoRunStderr)} >&2` : ':'}
   ${options.paseoRunOutput ? `printf '%s\\n' ${JSON.stringify(options.paseoRunOutput)}` : ':'}
@@ -193,6 +202,7 @@ fi
             max_diff_lines: 300,
             max_diff_files: 10,
             max_open_prs: options.maxOpenPrs ?? 2,
+            agent_stale_after_minutes: options.agentStaleAfterMinutes ?? 20,
           },
           verify: {
             autonomous_command: 'pnpm test',
@@ -619,5 +629,118 @@ describe('queue-worker & run-worker-tick', () => {
     expect(dryResult.stdout).toContain('GH_TOKEN=REDACTED')
     expect(dryResult.stdout).not.toContain('ghs_stub_token')
     expect(fs.existsSync(paseoLogPath)).toBe(false)
+  })
+
+  // Agents returned by `paseo ls` for the duplicate-agent guard. The fake
+  // paseo ignores --label filters server-side, so these also exercise the
+  // client-side label/status filtering in find_running_worker_agents.
+  const workerAgent = (overrides: Record<string, unknown>) => ({
+    id: 'aaaaaaaa-1111-4111-8111-111111111111',
+    status: 'running',
+    archivedAt: null,
+    updatedAt: new Date().toISOString(),
+    labels: { track: 'autonomous-worker', repo: 'demo', issue: '40' },
+    ...overrides,
+  })
+
+  const issue40Fixture = (
+    paseoAgents: unknown[],
+    extra: { paseoLsExitCode?: number; seedLocalOrigin?: boolean } = {},
+  ) =>
+    makeFixtureEnv({
+      projectItems: [
+        { status: 'Todo', content: { type: 'Issue', repository: 'acme/demo', number: 40 } },
+      ],
+      eligibleIssues: [
+        { number: 40, createdAt: '2026-12-01T00:00:00Z', labels: [{ name: 'agent/eligible' }] },
+      ],
+      paseoHost: '10.0.0.2:6767',
+      paseoAgents,
+      ...extra,
+    })
+
+  it('skips the tick when a fresh worker agent is already running for the issue', () => {
+    const agentId = 'aaaaaaaa-1111-4111-8111-111111111111'
+    const { hostConfigPath, paseoLogPath, env } = issue40Fixture([workerAgent({})])
+
+    const result = spawnSync(
+      path.join(scriptsDir, 'run-worker-tick'),
+      ['--config', hostConfigPath, '--repo', 'demo'],
+      { env, encoding: 'utf8' },
+    )
+
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.stdout).toContain(`agent(s) ${agentId} already running for #40; skipping tick`)
+    const paseoLog = fs.readFileSync(paseoLogPath, 'utf8')
+    expect(paseoLog).toContain('ls -g --all --background --json')
+    expect(paseoLog).toContain('--label issue=40')
+    expect(paseoLog).not.toContain('--new-workspace')
+    expect(paseoLog).not.toContain('stop ')
+  })
+
+  it('stops a stale running worker agent and skips the tick without spawning a replacement', () => {
+    const agentId = 'bbbbbbbb-2222-4222-8222-222222222222'
+    const stale = workerAgent({
+      id: agentId,
+      updatedAt: new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString(),
+    })
+    const { hostConfigPath, paseoLogPath, env } = issue40Fixture([stale])
+
+    const result = spawnSync(
+      path.join(scriptsDir, 'run-worker-tick'),
+      ['--config', hostConfigPath, '--repo', 'demo'],
+      { env, encoding: 'utf8' },
+    )
+
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.stdout).toContain(`stopping stale agent ${agentId} for #40`)
+    expect(result.stdout).toContain('next tick will retry')
+    const paseoLog = fs.readFileSync(paseoLogPath, 'utf8')
+    expect(paseoLog).toContain(`stop --host 10.0.0.2:6767 ${agentId}`)
+    expect(paseoLog).not.toContain('--new-workspace')
+  })
+
+  it('ignores closed, archived, and other-issue agents and proceeds with the tick', () => {
+    const { hostConfigPath, paseoLogPath, env } = issue40Fixture(
+      [
+        workerAgent({ id: 'cccccccc-3333-4333-8333-333333333333', status: 'closed' }),
+        workerAgent({
+          id: 'dddddddd-4444-4444-8444-444444444444',
+          archivedAt: '2026-12-10T00:00:00Z',
+        }),
+        workerAgent({
+          id: 'eeeeeeee-5555-4555-8555-555555555555',
+          labels: { track: 'autonomous-worker', repo: 'demo', issue: '999' },
+        }),
+      ],
+      { seedLocalOrigin: true },
+    )
+
+    const result = spawnSync(
+      path.join(scriptsDir, 'run-worker-tick'),
+      ['--config', hostConfigPath, '--repo', 'demo'],
+      { env, encoding: 'utf8' },
+    )
+
+    expect(result.status, result.stderr).toBe(0)
+    const paseoLog = fs.readFileSync(paseoLogPath, 'utf8')
+    expect(paseoLog).toContain('--new-workspace worktree')
+    expect(paseoLog).toContain('--new-branch agent/issue-40')
+    expect(paseoLog).not.toContain('stop ')
+  })
+
+  it('fails closed without spawning when the running-agent lookup fails', () => {
+    const { hostConfigPath, paseoLogPath, env } = issue40Fixture([], { paseoLsExitCode: 1 })
+
+    const result = spawnSync(
+      path.join(scriptsDir, 'run-worker-tick'),
+      ['--config', hostConfigPath, '--repo', 'demo'],
+      { env, encoding: 'utf8' },
+    )
+
+    expect(result.status).not.toBe(0)
+    expect(result.stderr).toContain('failed to list running paseo agents for issue #40')
+    const paseoLog = fs.readFileSync(paseoLogPath, 'utf8')
+    expect(paseoLog).not.toContain('--new-workspace')
   })
 })

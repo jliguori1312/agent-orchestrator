@@ -110,9 +110,59 @@ if (( dry_run == 1 )); then
   exit 0
 fi
 
+# Duplicate-agent guard (zero-LLM-cost): queue-worker only excludes issues
+# with an open PR, so a worker agent that outlives its tick -- e.g. restored
+# manually after a --wait-timeout kill, or still running when the next timer
+# fires -- would otherwise be duplicated on this tick. If a running agent
+# already carries this repo+issue's labels, skip the tick. A running agent
+# whose last update is older than the stale threshold is interrupted
+# (`paseo stop`, no archive/delete) and left for the next tick to retry
+# from a clean state; this tick never spawns a replacement in the same run,
+# avoiding worktree races with the agent it just stopped.
+require_cmd paseo
+stale_after_minutes="$(repo_jq_optional "$config_path" "$repo_slug" '.guardrails.agent_stale_after_minutes' '20')"
+running_agents_json="$(find_running_worker_agents "$paseo_host" "$repo_slug" "$issue_num")" \
+  || die "failed to list running paseo agents for issue #${issue_num}; skipping tick rather than risking a duplicate worker"
+
+if [[ "$running_agents_json" != "[]" ]]; then
+  stale_after_sec=$(( stale_after_minutes * 60 ))
+  cutoff_epoch=$(( $(date -u +%s) - stale_after_sec ))
+  fresh_ids=()
+  stale_ids=()
+  while IFS=$'\t' read -r agent_id agent_updated_at; do
+    [[ -n "$agent_id" ]] || continue
+    agent_epoch=""
+    if [[ -n "$agent_updated_at" ]] && agent_epoch="$(iso_to_epoch "$agent_updated_at" 2>/dev/null)"; then
+      :
+    else
+      agent_epoch="" # unparseable timestamps are treated as fresh: never kill on a guess
+    fi
+    if [[ -n "$agent_epoch" ]] && (( agent_epoch < cutoff_epoch )); then
+      stale_ids+=("$agent_id")
+    else
+      fresh_ids+=("$agent_id")
+    fi
+  done < <(jq -r '.[] | [.id, (.updatedAt // "")] | @tsv' <<<"$running_agents_json")
+
+  for agent_id in "${stale_ids[@]:-}"; do
+    [[ -n "$agent_id" ]] || continue
+    echo "worker-tick[${repo_slug}]: stopping stale agent ${agent_id} for #${issue_num} (no update for >${stale_after_minutes}m)"
+    stop_cmd=(paseo stop)
+    [[ -n "$paseo_host" ]] && stop_cmd+=(--host "$paseo_host")
+    stop_cmd+=("$agent_id")
+    "${stop_cmd[@]}" || echo "worker-tick[${repo_slug}]: warning: failed to stop stale agent ${agent_id}" >&2
+  done
+
+  if (( ${#fresh_ids[@]} > 0 )); then
+    echo "worker-tick[${repo_slug}]: agent(s) ${fresh_ids[*]} already running for #${issue_num}; skipping tick"
+  else
+    echo "worker-tick[${repo_slug}]: stopped stale agent(s) ${stale_ids[*]} for #${issue_num}; skipping tick, next tick will retry"
+  fi
+  exit 0
+fi
+
 "${ORCHESTRATOR_ROOT}/scripts/sync-worker-clone" --config "$config_path" --repo "$repo_slug"
 
 cmd+=(--env "GH_TOKEN=${GH_TOKEN}" "$prompt")
 
-require_cmd paseo
 run_and_archive_paseo "$paseo_host" worktree "${cmd[@]}"

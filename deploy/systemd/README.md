@@ -61,6 +61,14 @@ sudo -u agent-triage /opt/agent-orchestrator/scripts/gh-app-token \
 /opt/agent-orchestrator/scripts/run-worker-tick --repo <slug> --dry-run
 ```
 
+`run-worker-tick` then checks Paseo for an already-running worker agent
+carrying this repo+issue's labels (`track=autonomous-worker`, `repo=<slug>`,
+`issue=<number>`) before spawning one. A fresh running agent makes the tick
+skip (exit 0); a running agent with no update for
+`guardrails.agent_stale_after_minutes` minutes (default 20) is interrupted
+with `paseo stop` and the tick skips, leaving the next tick to retry. If the
+lookup itself fails, the tick fails closed instead of risking a duplicate.
+
 ## Enable per repository
 
 ```bash
