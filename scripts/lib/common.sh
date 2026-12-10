@@ -163,6 +163,37 @@ run_and_archive_paseo() {
   fi
 }
 
+# List non-archived agents with status "running" for one (repo slug, issue)
+# pair, as a JSON array. Workers spawned by run-worker-tick carry the labels
+# track=autonomous-worker / repo=<slug> / issue=<number>, so this is an exact
+# lookup; the labels are re-checked in jq so a daemon/client that ignores
+# --label filtering cannot cause a false match.
+#
+# -g --all --background: workers run in managed background worktrees and a
+# finished tick archives its workspace, so the plain `paseo ls` defaults can
+# hide a still-running worker (and --all then lets us filter archived rows out
+# in jq via archivedAt/status rather than trusting the listing mode).
+#
+# Usage: find_running_worker_agents <paseo_host> <repo_slug> <issue_num>
+find_running_worker_agents() {
+  local paseo_host="$1" repo_slug="$2" issue_num="$3"
+  local cmd=(paseo ls -g --all --background --json
+    --label "track=autonomous-worker"
+    --label "repo=${repo_slug}"
+    --label "issue=${issue_num}")
+  [[ -n "$paseo_host" ]] && cmd+=(--host "$paseo_host")
+  "${cmd[@]}" | jq -c --arg repo "$repo_slug" --arg issue "$issue_num" '
+    if type != "array" then error("unexpected paseo ls output: expected a JSON array") else . end
+    | map(select(
+        .status == "running"
+        and (.archivedAt == null)
+        and (.labels.track == "autonomous-worker")
+        and (.labels.repo == $repo)
+        and ((.labels.issue | tostring) == $issue)
+      ))
+  '
+}
+
 repo_jq() {
   local config="$1"
   local slug="$2"
