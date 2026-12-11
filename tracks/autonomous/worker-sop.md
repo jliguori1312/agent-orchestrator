@@ -16,7 +16,10 @@ human reviews and merges every PR.
   or hand-edit generated files (types, lockfiles, etc.).
 - **No new dependencies.** Do not add or upgrade packages.
 - **Hard diff cap:** Do not exceed the target repo's diff budget (default `<= 300`
-  non-generated changed lines, `<= 10` files).
+  changed lines `insertions + deletions` across non-test, non-generated files,
+  `<= 10` non-test files). Test files (`*.spec.*`, `*.test.*`, `test/`, `tests/`)
+  are excluded from the cap — keep them concise and behavioral rather than
+  compacting formatting or dropping edge cases to hit a line count.
 - **One issue = one PR.** Never bundle unrelated refactors or drive-by fixes.
 - **Never merge, approve, or mark a PR ready for auto-merge.** Always open a
   **Draft PR** (`gh pr create --draft`).
@@ -66,15 +69,26 @@ and never expect cloud or deploy credentials on this host.
    - Run the protected-path check command provided in your launch prompt
      (`scripts/check-protected-paths --include-worktree`). Any violation is a
      hard abort.
-   - Check `git diff --stat origin/<base>...HEAD` against the line and file caps.
+   - Check `git diff --stat origin/<base>...HEAD` against the non-test line and
+     file caps.
    - Run the autonomous verify command from your launch prompt (e.g.
      `pnpm typecheck && pnpm test`). If verification fails **twice** on the same
      root cause, abort with the failure analysis — do not thrash.
 4. **Adversarial self-review (Reviewer A pass):**
-   - If Paseo subagent tools are available, spawn one read-only Reviewer A (using
-     `list_profiles` / `list_providers`, preferring a different model family when
-     available) to audit the diff for Blocking bugs, spec divergence, and test
-     honesty (`G5`). Fix any Blocking findings in this session and re-verify.
+   - If Paseo subagent tools are available, call `list_profiles` first and use
+     the configured reviewer profile (e.g. `Reviewer A` / `Standard Review`) if
+     one is present — materialize its `provider`/`model`, `modeId`,
+     `thinkingOptionId`, and `options` directly (enforcing read-only behavior in
+     the prompt even when `modeId` is `full-access`). Do **not** fall back to an
+     unconfigured model from `list_models` when a reviewer profile exists. Only
+     if no reviewer profile is configured, use `list_providers` / `list_models`
+     to pick a fast, low-cost model (preferring a different model family when
+     available).
+   - Wait for Reviewer A with `paseo wait <reviewer-agent-id>` rather than
+     arbitrary `sleep` loops (and do not end your turn before pushing, as
+     `paseo run` may treat an idle parent turn as finished). Audit the diff for
+     Blocking bugs, spec divergence, and test honesty (`G5`), then fix any
+     Blocking findings in this session and re-verify.
    - If running without subagent tools, run a structured self-audit against the
      issue DoD, protected paths, and behavioral test quality before pushing.
 5. **Push & open Draft PR (with Change Dossier):**
