@@ -71,7 +71,7 @@ Run parameters:
 - Issue: #${issue_num}
 - Branch: ${branch_name} (base: origin/${base_branch})
 - Protected paths file: ${protected_file} (HARD PROHIBITION — abort to needs-human if needed)
-- Diff cap: <= ${max_lines} non-generated lines, <= ${max_files} files
+- Diff cap: <= ${max_lines} changed lines (insertions + deletions) across non-test, non-generated files, <= ${max_files} non-test files (test files excluded from cap)
 - Verify command: ${verify_cmd}
 - Protected paths check command:
     ${ORCHESTRATOR_ROOT}/scripts/check-protected-paths --repo-dir . --base origin/${base_branch} --protected-file ${protected_file} --include-worktree
