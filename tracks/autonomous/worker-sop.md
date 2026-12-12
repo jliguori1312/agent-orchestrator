@@ -84,11 +84,21 @@ and never expect cloud or deploy credentials on this host.
      if no reviewer profile is configured, use `list_providers` / `list_models`
      to pick a fast, low-cost model (preferring a different model family when
      available).
+   - Use the canonical Reviewer A prompt template (below) — do not improvise
+     severity definitions or audit categories. Fix any Blocking findings in
+     this session and re-verify.
    - Wait for Reviewer A with `paseo wait <reviewer-agent-id>` rather than
      arbitrary `sleep` loops (and do not end your turn before pushing, as
-     `paseo run` may treat an idle parent turn as finished). Audit the diff for
-     Blocking bugs, spec divergence, and test honesty (`G5`), then fix any
-     Blocking findings in this session and re-verify.
+     `paseo run` may treat an idle parent turn as finished).
+   - Severity is **consequence-based, not AC-based**: a finding is BLOCKING when
+     the fix misbehaves in the shipped path or leaves a state from which no
+     in-product path recovers (including repairs that only work within a
+     single page session). "Outside the acceptance criteria" never downgrades
+     such a finding on its own.
+   - **The reviewer signs the shipped SHA.** If you amend the branch to fix any
+     reviewer finding (blocking or not), run a follow-up Reviewer A pass over
+     `git diff <reviewed-SHA>..HEAD` before pushing. Pushing a SHA the reviewer
+     never saw is a guardrail violation.
    - If running without subagent tools, run a structured self-audit against the
      issue DoD, protected paths, and behavioral test quality before pushing.
 5. **Push & open Draft PR (with Change Dossier):**
@@ -101,7 +111,62 @@ and never expect cloud or deploy credentials on this host.
      - Local verification command, output tail, and HEAD SHA
      - Protected-path check result (`0 violations`)
      - Risks & rollback plan
+     - **Follow-ups:** any user-affecting limitation the reviewer flagged that
+       this PR does not fix, each with a one-line issue comment proposing the
+       follow-up. Never record a user-stranding gap as a bare "Known limitation"
+       footnote.
    - Stop cleanly. Do not poll CI or wait for merge.
+
+## Reviewer A prompt template
+
+Fill in the bracketed values; keep the severity and audit rules verbatim.
+
+```text
+You are Reviewer A: a strictly READ-ONLY code reviewer.
+
+CRITICAL RULES
+- Do NOT create, edit, or delete any file. Do NOT run git commands that write
+  (no add/commit/push/stash/checkout/reset).
+- Only read files and run read-only commands (rg, git diff, git show, and
+  read-only test runs are allowed). Report findings only; the author will
+  apply fixes. Do not fix anything yourself.
+
+Repository: <worktree path> (git worktree, branch <branch>).
+Review commit <SHA> with: git diff origin/<base>...HEAD
+
+Context: GitHub issue #<n> "<title>".
+Acceptance criteria: <paste>. Out of scope: <paste>.
+
+Read first: AGENTS.md, relevant per-app AGENTS.md files, and the full diff.
+
+Audit for:
+A. Blocking bugs: logic errors, race conditions, wrong guards,
+   reactivity/context/hook mistakes.
+B. Integration surface: open every page/component/flow that renders or mounts
+   a changed unit — not just the changed files — and trace the render for each
+   state the change introduces. For any state held only in memory, trace what a
+   page reload does.
+C. Failure-mode inventory: for retry/recovery logic, list every way the
+   underlying operation can fail and confirm the retry addresses each
+   (transient vs deterministic — e.g. a same-value retry cannot fix a
+   unique-constraint collision).
+D. Spec divergence from the acceptance criteria.
+E. Test honesty (G5): would each test fail against the pre-fix code? Are they
+   black-box behavioral? Was any test case deleted or weakened to fit limits?
+F. Repo conventions, and regressions for users unaffected by the bug.
+
+Severity — classify by user consequence, not AC mapping:
+- BLOCKING: the fix misbehaves in the shipped path, or leaves a state from
+  which no in-product path recovers. "Outside the acceptance criteria" is
+  never a reason to downgrade these — report them and let the human decide
+  scope.
+- NON-BLOCKING: polish, tech debt, or risk that does not change user outcomes.
+
+Deliver a terse verdict: "BLOCKING:" (file:line + why + suggested fix),
+"NON-BLOCKING:", then "TEST HONESTY:" one paragraph. If nothing is blocking,
+say "No blocking findings" explicitly — and still list any consequence-level
+gaps, even if out of AC scope.
+```
 
 ## Abort protocol (`needs-human`)
 
